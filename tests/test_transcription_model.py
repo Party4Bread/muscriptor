@@ -18,7 +18,7 @@ from muscriptor.transcription_model import TranscriptionModel
 EOS = 99
 
 
-def _run(batches, *, batch_size, seek_times, no_eos_is_ok=False):
+def _run(batches, *, batch_size, seek_times, no_eos_is_ok=False, token_sink=None):
     """Drive _generate_token_stream with a fake model.
 
     ``batches`` is one list of rows per expected ``generate()`` call; each row
@@ -49,6 +49,7 @@ def _run(batches, *, batch_size, seek_times, no_eos_is_ok=False):
         temperature=1.0,
         cfg_coef=2.0,
         no_eos_is_ok=no_eos_is_ok,
+        token_sink=token_sink,
     )
     return stream, pulled
 
@@ -165,3 +166,58 @@ def test_missing_eos_warns_and_still_emits_when_allowed():
         21,
         ProgressEvent(completed=2, total=2),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Token capture + rendering (interactive re-decode support)
+# ---------------------------------------------------------------------------
+
+
+def test_token_sink_captures_per_chunk_tokens():
+    # Two chunks, batch_size=1: chunk 0 = [10, 11, EOS], chunk 1 = [20, EOS].
+    sink: dict[int, list[int]] = {}
+    stream, _ = _run(
+        [[[10], [11], [EOS]], [[20], [EOS]]],
+        batch_size=1,
+        seek_times=[0.0, 5.0],
+        token_sink=sink,
+    )
+    list(stream)  # drain
+    # EOS excluded; every other generated token retained under its chunk index.
+    assert sink == {0: [10, 11], 1: [20]}
+
+
+def _real_model():
+    """A TranscriptionModel wired with a real tokenizer but a stub LM.
+
+    render_tokens / _token_label only touch the tokenizer and the
+    program→instrument map, so no weights are needed.
+    """
+    from muscriptor.tokenizer.mt3 import MT3Tokenizer
+    from muscriptor.transcription_model import TranscriptionModel
+
+    tok = MT3Tokenizer(instrument_vocabulary="MT3_FULL_PLUS", max_shift_steps=1001)
+    return TranscriptionModel(model=object(), tokenizer=tok, device=torch.device("cpu"))
+
+
+def test_render_tokens_labels_and_times():
+    tm = _real_model()
+    vocab = tm._tokenizer._vocab
+
+    def idx(etype, value):
+        return next(
+            i for i, e in enumerate(vocab) if e.type == etype and e.value == value
+        )
+
+    tokens = [idx("shift", 10), idx("program", 0), idx("velocity", 1), idx("pitch", 60)]
+    out = tm.render_tokens(tokens, seek_time=5.0)
+
+    assert [t["type"] for t in out] == ["shift", "program", "velocity", "pitch"]
+    # shift +10 frames at 100 Hz advances the clock to 5.0 + 0.10s; later tokens
+    # in the same instant carry that same time.
+    assert out[0]["label"] == "shift +10"
+    assert out[0]["time"] == pytest.approx(5.1)
+    assert "acoustic_piano" in out[1]["label"]
+    assert out[1]["time"] == pytest.approx(5.1)
+    assert out[2]["label"] == "note-on"
+    assert out[3]["label"] == "pitch 60 · C4"

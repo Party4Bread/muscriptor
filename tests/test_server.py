@@ -24,16 +24,24 @@ from muscriptor.transcription_model import TranscriptionModel
 FAKE_MIDI = b"FAKE_MIDI_BYTES"
 
 
-def make_model(events=(), midi=FAKE_MIDI):
+def make_model(events=(), midi=FAKE_MIDI, num_chunks=1):
     """A mock standing in for TranscriptionModel.
 
     Autospec'd against the real class so the mock fakes isinstance and keeps
     method signatures in sync with what the server calls — but no weights or
     audio decoding are loaded.
     """
+    import torch
+
     model = create_autospec(TranscriptionModel, instance=True)
     model.transcribe.return_value = list(events)
     model.events_to_midi_bytes.return_value = midi
+    # The interactive re-decode path caches a decoded waveform + chunk count.
+    # Autospec turns class attributes into mocks, so restore the real geometry.
+    model.SAMPLE_RATE = 16000
+    model.SEGMENT_DURATION = 5.0
+    model.load_wav.return_value = torch.zeros(1, num_chunks * 16000 * 5)
+    model.num_chunks.return_value = num_chunks
     return model
 
 
@@ -110,8 +118,10 @@ def test_transcribe_streams_sse_events(tmp_path):
     assert resp.headers["content-type"].startswith("text/event-stream")
 
     parsed = _parse_sse(resp.text)
-    # Note events, then a trailing base64-encoded MIDI event.
-    assert parsed[:-1] == [event_to_dict(e) for e in events]
+    # A leading job event (for interactive re-decode), then the note events,
+    # then a trailing base64-encoded MIDI event.
+    assert parsed[0]["type"] == "job"
+    assert parsed[1:-1] == [event_to_dict(e) for e in events]
     assert parsed[-1] == {
         "type": "midi",
         "data": base64.b64encode(FAKE_MIDI).decode("ascii"),
@@ -154,8 +164,10 @@ def test_transcribe_empty_stream(tmp_path):
         files={"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")},
     )
     assert resp.status_code == 200
-    # No notes, but the trailing MIDI event is still emitted.
-    assert _parse_sse(resp.text) == [
+    # No notes, but the leading job event and trailing MIDI event are emitted.
+    parsed = _parse_sse(resp.text)
+    assert parsed[0]["type"] == "job"
+    assert parsed[1:] == [
         {"type": "midi", "data": base64.b64encode(FAKE_MIDI).decode("ascii")}
     ]
 
@@ -287,6 +299,126 @@ def test_export_midi_rejects_bad_payload():
     # A note missing a required field.
     resp = client.post("/export-midi", json={"notes": [{"pitch": 60}]})
     assert resp.status_code == 422
+
+
+def _mint_job(client, tmp_path, num_chunks=1):
+    """Run a transcription and return the job id from its leading job event."""
+    resp = client.post(
+        "/transcribe",
+        files={"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")},
+    )
+    assert resp.status_code == 200
+    job = next(p for p in _parse_sse(resp.text) if p["type"] == "job")
+    return job["id"]
+
+
+def test_transcribe_emits_job_event(tmp_path):
+    model = make_model(num_chunks=3)
+    client = TestClient(create_app(model))
+    resp = client.post(
+        "/transcribe",
+        files={"file": ("silent.wav", _wav_bytes(tmp_path), "audio/wav")},
+    )
+    job = next(p for p in _parse_sse(resp.text) if p["type"] == "job")
+    assert isinstance(job["id"], str) and job["id"]
+    assert job["chunks"] == 3
+    assert job["segment"] == 5.0
+
+
+def test_redecode_chunk_tokens_ok(tmp_path):
+    model = make_model(num_chunks=2)
+    model.render_tokens.return_value = [
+        {
+            "index": 0,
+            "id": 5,
+            "type": "shift",
+            "value": 10,
+            "label": "shift +10",
+            "time": 0.1,
+        }
+    ]
+    client = TestClient(create_app(model))
+    job_id = _mint_job(client, tmp_path, num_chunks=2)
+
+    resp = client.get(f"/redecode/{job_id}/chunk/0")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["index"] == 0
+    assert body["seek"] == 0.0
+    assert body["next_seek"] == 5.0  # a following chunk exists
+    assert body["tokens"] == model.render_tokens.return_value
+
+
+def test_redecode_chunk_tokens_last_chunk_has_no_next(tmp_path):
+    model = make_model(num_chunks=2)
+    model.render_tokens.return_value = []
+    client = TestClient(create_app(model))
+    job_id = _mint_job(client, tmp_path, num_chunks=2)
+    body = client.get(f"/redecode/{job_id}/chunk/1").json()
+    assert body["seek"] == 5.0
+    assert body["next_seek"] is None
+
+
+def test_redecode_unknown_job_is_404():
+    client = TestClient(create_app(make_model()), raise_server_exceptions=False)
+    assert client.get("/redecode/nope/chunk/0").status_code == 404
+    assert client.post("/redecode/nope/chunk/0", json={"cut": 0}).status_code == 404
+
+
+def test_redecode_chunk_out_of_range_is_404(tmp_path):
+    client = TestClient(
+        create_app(make_model(num_chunks=1)), raise_server_exceptions=False
+    )
+    job_id = _mint_job(client, tmp_path, num_chunks=1)
+    assert client.get(f"/redecode/{job_id}/chunk/5").status_code == 404
+
+
+def test_redecode_run_ok(tmp_path):
+    start = NoteStartEvent(
+        pitch=60, start_time=0.1, index=0, instrument="clean_electric_guitar"
+    )
+    end = NoteEndEvent(end_time=0.4, start_event=start)
+    model = make_model(num_chunks=2)
+    model.redecode_chunk.return_value = ([1, 2, 3], [start, end])
+    model.render_tokens.return_value = [{"index": 0, "label": "program 27"}]
+    client = TestClient(create_app(model))
+    job_id = _mint_job(client, tmp_path, num_chunks=2)
+
+    resp = client.post(
+        f"/redecode/{job_id}/chunk/0",
+        json={"cut": 0, "instruments": ["clean_electric_guitar"]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["seek"] == 0.0 and body["next_seek"] == 5.0
+    assert body["notes"] == [event_to_dict(start), event_to_dict(end)]
+    assert body["tokens"] == model.render_tokens.return_value
+    # The chunk index, forced prefix, and instruments reach the model.
+    args = model.redecode_chunk.call_args.args
+    assert args[1] == 0  # chunk index
+    assert args[2] == []  # empty prefix (no tokens captured by the mock)
+    assert args[3] == ["clean_electric_guitar"]
+
+
+def test_redecode_run_unknown_instrument_is_400(tmp_path):
+    client = TestClient(
+        create_app(make_model(num_chunks=1)), raise_server_exceptions=False
+    )
+    job_id = _mint_job(client, tmp_path, num_chunks=1)
+    resp = client.post(
+        f"/redecode/{job_id}/chunk/0", json={"cut": 0, "instruments": ["nope"]}
+    )
+    assert resp.status_code == 400
+
+
+def test_redecode_run_bad_chunk_is_404(tmp_path):
+    client = TestClient(
+        create_app(make_model(num_chunks=1)), raise_server_exceptions=False
+    )
+    job_id = _mint_job(client, tmp_path, num_chunks=1)
+    assert (
+        client.post(f"/redecode/{job_id}/chunk/9", json={"cut": 0}).status_code == 404
+    )
 
 
 def test_export_midi_unknown_instrument_is_400():

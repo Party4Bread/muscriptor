@@ -17,7 +17,9 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 import wave
+from collections import OrderedDict
 from pathlib import Path
 from typing import Annotated
 
@@ -84,6 +86,14 @@ class ExportRequest(BaseModel):
     notes: list[ExportNote]
 
 
+class RedecodeRequest(BaseModel):
+    """Body of a re-decode request: keep ``cut`` prefix tokens, regenerate the
+    rest of the chunk under ``instruments`` (empty = unconditioned)."""
+
+    cut: int = 0
+    instruments: list[str] = []
+
+
 def export_notes_to_events(
     notes: list[ExportNote],
 ) -> list[NoteStartEvent | NoteEndEvent]:
@@ -121,6 +131,30 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
     # upstream connection open after the browser aborts).
     cancel_guard = threading.Lock()
     current_cancel: threading.Event | None = None
+
+    # Retained state for interactive re-decoding, keyed by an opaque job id
+    # handed to the client at transcription time. Each entry keeps the decoded
+    # 16 kHz waveform (on CPU) and the exact per-chunk token lists, so a chunk
+    # can be re-decoded from a forced prefix without re-uploading audio. Bounded
+    # to the few most recent jobs (LRU) — this is a demo server, not a store.
+    max_jobs = 4
+    jobs: "OrderedDict[str, dict]" = OrderedDict()
+    jobs_guard = threading.Lock()
+
+    def put_job(job_id: str, state: dict) -> None:
+        with jobs_guard:
+            jobs[job_id] = state
+            jobs.move_to_end(job_id)
+            while len(jobs) > max_jobs:
+                jobs.popitem(last=False)
+
+    def get_job(job_id: str) -> dict:
+        with jobs_guard:
+            state = jobs.get(job_id)
+            if state is None:
+                raise HTTPException(status_code=404, detail=f"unknown job {job_id!r}")
+            jobs.move_to_end(job_id)
+            return state
 
     @app.get("/health")
     async def health():
@@ -170,6 +204,24 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                 detail=f"unknown instrument name(s): {', '.join(unknown)}",
             )
 
+        # Decode the waveform once (16 kHz mono) so it can be both transcribed
+        # and cached for interactive re-decoding. Register a job up front; its
+        # per-chunk token lists (`job_tokens`) are the same object handed to
+        # `transcribe(token_sink=...)`, so they fill in as generation streams.
+        mono = await asyncio.to_thread(model.load_wav, (wav, sr))
+        num_chunks = model.num_chunks(mono.shape[-1])
+        job_id = uuid.uuid4().hex
+        job_tokens: dict[int, list[int]] = {}
+        put_job(
+            job_id,
+            {
+                "wav": mono.detach().to("cpu"),
+                "tokens": job_tokens,
+                "num_chunks": num_chunks,
+                "instruments": list(instruments),
+            },
+        )
+
         # Preempt whoever holds the lock, then wait for it. The short acquire
         # timeout re-signals each second so that even a run that started while
         # we were already waiting (another preempting request that beat us to
@@ -204,16 +256,32 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
 
         def gen():
             try:
+                # Up-front: the job id + chunk count, so the client can offer
+                # interactive re-decoding of any chunk once transcription is done.
+                yield (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "job",
+                            "id": job_id,
+                            "chunks": num_chunks,
+                            "segment": model.SEGMENT_DURATION,
+                        }
+                    )
+                    + "\n\n"
+                )
                 events: list[NoteStartEvent | NoteEndEvent] = []
                 # batch_size=1 so each chunk's notes stream out as soon as it is
                 # generated, instead of waiting for a whole batch of chunks.
                 # no_eos_is_ok=True so one runaway chunk that never emits EOS only
                 # warns (and keeps its notes) instead of aborting the whole stream.
+                # token_sink retains the exact tokens for interactive re-decode.
                 for ev in model.transcribe(
                     (wav, sr),
                     instruments=instruments or None,
                     batch_size=1,
                     no_eos_is_ok=True,
+                    token_sink=job_tokens,
                 ):
                     # A newer request preempted this run — stop generating
                     # (closing the model.transcribe generator) and release the
@@ -337,6 +405,88 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
             media_type="audio/midi",
             headers={"Content-Disposition": 'attachment; filename="transcription.mid"'},
         )
+
+    def _chunk_window(job: dict, index: int) -> tuple[float, float | None]:
+        """(seek, next_seek) times bounding chunk ``index`` — next is None last."""
+        seek = index * model.SEGMENT_DURATION
+        next_seek = (
+            (index + 1) * model.SEGMENT_DURATION
+            if index + 1 < job["num_chunks"]
+            else None
+        )
+        return seek, next_seek
+
+    @app.get("/redecode/{job_id}/chunk/{index}")
+    async def redecode_chunk_tokens(job_id: str, index: int):
+        """The retained token stream for one chunk, annotated for the inspector."""
+        job = get_job(job_id)
+        if not 0 <= index < job["num_chunks"]:
+            raise HTTPException(
+                status_code=404,
+                detail=f"chunk {index} out of range [0, {job['num_chunks']})",
+            )
+        seek, next_seek = _chunk_window(job, index)
+        tokens = job["tokens"].get(index, [])
+        return {
+            "index": index,
+            "seek": seek,
+            "next_seek": next_seek,
+            "tokens": model.render_tokens(tokens, seek),
+        }
+
+    @app.post("/redecode/{job_id}/chunk/{index}")
+    async def redecode_chunk_run(job_id: str, index: int, req: RedecodeRequest):
+        """Re-decode a chunk from a forced prefix under a chosen instrument.
+
+        Keeps the first ``req.cut`` of the chunk's tokens, regenerates the rest
+        conditioned on ``req.instruments``, and returns the new token stream and
+        note events (every onset inside this chunk's window) so the client can
+        replace that window in the piano roll.
+        """
+        job = get_job(job_id)
+        if not 0 <= index < job["num_chunks"]:
+            raise HTTPException(
+                status_code=404,
+                detail=f"chunk {index} out of range [0, {job['num_chunks']})",
+            )
+        unknown = [n for n in req.instruments if n not in MT3_FULL_PLUS_GROUP_NAMES]
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown instrument name(s): {', '.join(unknown)}",
+            )
+        original = job["tokens"].get(index, [])
+        cut = max(0, min(req.cut, len(original)))
+        prompt = original[:cut]
+
+        def run():
+            # Share the single-model lock with /transcribe so a re-decode and a
+            # transcription never run generation concurrently.
+            if not transcribe_lock.acquire(True, lock_timeout_s):
+                raise HTTPException(
+                    status_code=503, detail="server busy: try again shortly"
+                )
+            try:
+                return model.redecode_chunk(
+                    job["wav"], index, prompt, req.instruments or None
+                )
+            finally:
+                transcribe_lock.release()
+
+        try:
+            tokens, events = await asyncio.to_thread(run)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        job["tokens"][index] = tokens
+        seek, next_seek = _chunk_window(job, index)
+        return {
+            "index": index,
+            "seek": seek,
+            "next_seek": next_seek,
+            "tokens": model.render_tokens(tokens, seek),
+            "notes": [event_to_dict(e) for e in events],
+        }
 
     if web_dir is not None:
         web_path = Path(web_dir)
