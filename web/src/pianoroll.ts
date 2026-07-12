@@ -26,6 +26,29 @@ const NOTE_GAP_PX = 1.5;
 /** Upward nudge per overlapping same-pitch note drawn in front, so it peeks out. */
 const NOTE_STACK_PX = 1.5;
 
+/**
+ * How close (px) to a note's right edge a press counts as a resize grab rather
+ * than a move. Only applies to notes at least this much wider, so a thin note
+ * still moves as a whole.
+ */
+const RESIZE_EDGE_PX = 6;
+
+/** Shortest note (seconds) a correction edit can make — matches the audio floor. */
+export const MIN_NOTE_DURATION_SEC = 0.05;
+
+/** How many edit steps the undo stack keeps. */
+const HISTORY_LIMIT = 100;
+
+/**
+ * A note under the cursor plus whether the cursor is over its right edge (a
+ * resize grab) rather than its body (a move grab). Returned by
+ * {@link PianoRoll.hitNote}.
+ */
+export interface NoteHit {
+  note: RollNote;
+  edge: boolean;
+}
+
 /** Ease-out cubic: fast start, slowing as it reaches the end. */
 function easeOut(t: number): number {
   const u = 1 - t;
@@ -107,6 +130,25 @@ export class PianoRoll {
   private pitchTop = DEFAULT_PITCH_TOP;
   /** Loaded audio length in seconds; caps how far the time axis can scroll. */
   private contentDuration = 0;
+
+  // --- Correction editing state -------------------------------------------
+  /** When true, the roll accepts note edits (select/move/resize/draw/delete). */
+  private editable = false;
+  /** Notes currently selected for editing (identity, not index). */
+  private selected = new Set<RollNote>();
+  /**
+   * Fired after any committed edit (move/resize/draw/delete/undo/redo) so the
+   * app can re-sync playback and regenerate the exported MIDI. Set by the owner.
+   */
+  onChange: (() => void) | null = null;
+  /** Undo / redo stacks of whole-note-list snapshots (deep-copied). */
+  private history: RollNote[][] = [];
+  private future: RollNote[][] = [];
+  /** Snapshot captured at the start of a drag, committed to history on release. */
+  private pendingSnapshot: RollNote[] | null = null;
+  /** Row height / top pitch from the last render, so hit-testing matches what's drawn. */
+  private lastRowH = 0;
+  private lastPitchTop = DEFAULT_PITCH_TOP;
 
   get pxPerSec(): number {
     return this._pxPerSec;
@@ -213,6 +255,15 @@ export class PianoRoll {
     this.pxPerPitch = null;
     this.pitchTop = DEFAULT_PITCH_TOP;
     this.contentDuration = 0;
+    // Reset editing state, but keep the `onChange` subscription — it belongs to
+    // the canvas/app for the roll's whole lifetime, not to one transcription.
+    this.editable = false;
+    this.selected.clear();
+    this.history = [];
+    this.future = [];
+    this.pendingSnapshot = null;
+    this.lastRowH = 0;
+    this.lastPitchTop = DEFAULT_PITCH_TOP;
   }
 
   /** Add `deltaSeconds` to the left-edge offset, taking the view out of follow mode. */
@@ -296,6 +347,157 @@ export class PianoRoll {
     return Math.max(0, this.lastOffset + (x - KEY_WIDTH) / this._pxPerSec);
   }
 
+  // --- Correction editing --------------------------------------------------
+
+  /** Enter or leave edit mode. Leaving clears the current selection. */
+  setEditable(editable: boolean) {
+    this.editable = editable;
+    if (!editable) this.selected.clear();
+  }
+
+  get isEditable(): boolean {
+    return this.editable;
+  }
+
+  /** Canvas-relative y pixel → nearest MIDI pitch, using the last drawn layout. */
+  yToPitch(y: number): number {
+    if (this.lastRowH <= 0) return this.lastPitchTop;
+    return Math.round(this.lastPitchTop - y / this.lastRowH);
+  }
+
+  /** Clamp a pitch to the drawable range [A0, C8]. */
+  clampPitch(pitch: number): number {
+    return Math.min(PITCH_MAX, Math.max(PITCH_MIN, Math.round(pitch)));
+  }
+
+  /**
+   * Topmost visible note under a canvas-relative (x, y), or null. `edge` is true
+   * when the cursor is over the note's right edge (a resize grab). Iterates back
+   * to front so the note drawn on top — the one the user sees — wins.
+   */
+  hitNote(x: number, y: number): NoteHit | null {
+    const rowH = this.lastRowH;
+    if (rowH <= 0) return null;
+    for (let i = this.notes.length - 1; i >= 0; i--) {
+      const n = this.notes[i];
+      if (n.pitch < PITCH_MIN || n.pitch > PITCH_MAX) continue;
+      if (this.hiddenInstruments.has(n.instrument)) continue;
+      const ny = (this.lastPitchTop - n.pitch) * rowH;
+      if (y < ny || y > ny + rowH) continue;
+      const nx = KEY_WIDTH + (n.start - this.lastOffset) * this._pxPerSec;
+      const nw = Math.max(2, (n.end - n.start) * this._pxPerSec);
+      if (x < nx - 1 || x > nx + nw + 1) continue;
+      const edge = nw > RESIZE_EDGE_PX * 1.5 && x >= nx + nw - RESIZE_EDGE_PX;
+      return { note: n, edge };
+    }
+    return null;
+  }
+
+  /**
+   * Update the selection. `note === null` clears it; `additive` toggles the note
+   * in/out of a multi-selection; otherwise the note becomes the sole selection
+   * (unless it's already selected, so a click on one of several selected notes
+   * can start a group drag without collapsing the selection).
+   */
+  select(note: RollNote | null, additive = false) {
+    if (note === null) {
+      this.selected.clear();
+      return;
+    }
+    if (additive) {
+      if (this.selected.has(note)) this.selected.delete(note);
+      else this.selected.add(note);
+    } else if (!this.selected.has(note)) {
+      this.selected.clear();
+      this.selected.add(note);
+    }
+  }
+
+  isSelected(note: RollNote): boolean {
+    return this.selected.has(note);
+  }
+
+  getSelected(): RollNote[] {
+    return [...this.selected];
+  }
+
+  get selectionSize(): number {
+    return this.selected.size;
+  }
+
+  clearSelection() {
+    this.selected.clear();
+  }
+
+  /**
+   * Snapshot the note list before a drag begins. Paired with
+   * {@link commitEdit}, which pushes the snapshot onto the undo stack only if
+   * the drag actually changed something — so a plain click leaves no history.
+   */
+  beginEdit() {
+    this.pendingSnapshot = this.notes.map((n) => ({ ...n }));
+  }
+
+  /** Add a note directly (no history / no onChange) — used mid-draw-gesture. */
+  insertNote(note: RollNote) {
+    this.notes.push(note);
+  }
+
+  /** Finish a drag started with {@link beginEdit}; records history if `mutated`. */
+  commitEdit(mutated: boolean) {
+    if (mutated && this.pendingSnapshot) {
+      this.pushHistory(this.pendingSnapshot);
+      this.onChange?.();
+    }
+    this.pendingSnapshot = null;
+  }
+
+  /** Delete every selected note as one undoable edit. */
+  deleteSelected() {
+    if (this.selected.size === 0) return;
+    this.pushHistory(this.notes.map((n) => ({ ...n })));
+    this.notes = this.notes.filter((n) => !this.selected.has(n));
+    this.selected.clear();
+    this.onChange?.();
+  }
+
+  private pushHistory(snapshot: RollNote[]) {
+    this.history.push(snapshot);
+    if (this.history.length > HISTORY_LIMIT) this.history.shift();
+    this.future = [];
+  }
+
+  get canUndo(): boolean {
+    return this.history.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.future.length > 0;
+  }
+
+  undo() {
+    const prev = this.history.pop();
+    if (!prev) return;
+    this.future.push(this.notes.map((n) => ({ ...n })));
+    this.notes = prev;
+    this.selected.clear();
+    this.onChange?.();
+  }
+
+  redo() {
+    const next = this.future.pop();
+    if (!next) return;
+    this.history.push(this.notes.map((n) => ({ ...n })));
+    this.notes = next;
+    this.selected.clear();
+    this.onChange?.();
+  }
+
+  /** A copy of the current notes — for MIDI export and audio re-scheduling. */
+  getNotes(): RollNote[] {
+    return this.notes.map((n) => ({ ...n }));
+  }
+
   /** Latest note end across all notes — drives x-axis scroll. */
   private maxEnd(): number {
     let m = 0;
@@ -355,6 +557,9 @@ export class PianoRoll {
     // has pinched vertically.
     const rowH = this.pxPerPitch ?? H / DEFAULT_PITCH_RANGE;
     const pitchTop = this.pxPerPitch === null ? DEFAULT_PITCH_TOP : this.pitchTop;
+    // Remembered for hit-testing so edits land on exactly what's drawn.
+    this.lastRowH = rowH;
+    this.lastPitchTop = pitchTop;
 
     // Everything time-indexed lives in the content area to the right of the
     // key strip; clip so notes/grid can't bleed under the keyboard.
@@ -442,7 +647,20 @@ export class PianoRoll {
       }
       ctx.globalAlpha = alpha;
       ctx.fillStyle = instrumentColor(n.instrument);
-      ctx.fillRect(x, y, w, Math.max(2, rowH - rowGap));
+      const h = Math.max(2, rowH - rowGap);
+      ctx.fillRect(x, y, w, h);
+      // Selected notes get a bright outline (and a right-edge resize handle) so
+      // it's clear what a move/resize/delete will act on.
+      if (this.editable && this.selected.has(n)) {
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(x + 0.75, y + 0.75, Math.max(1, w - 1.5), Math.max(1, h - 1.5));
+        if (w > RESIZE_EDGE_PX * 1.5) {
+          ctx.fillStyle = "rgba(255,255,255,0.85)";
+          ctx.fillRect(x + w - 2, y + 1, 2, Math.max(1, h - 2));
+        }
+      }
     }
     ctx.globalAlpha = 1;
 

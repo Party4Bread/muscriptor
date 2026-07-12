@@ -19,6 +19,8 @@ import { WelcomeScreen } from "./components/WelcomeScreen";
  */
 export type AppError = { kind: "server" | "file"; message: string };
 import { ProgressEstimator, formatClock } from "./progress";
+import { exportMidi } from "./sse";
+import { label } from "./instruments";
 
 type Screen = "welcome" | "transcribe";
 
@@ -67,6 +69,20 @@ export function App() {
   // True while a file is being dragged over the window. On the welcome screen
   // this swaps the panel's prompt in place instead of showing the overlay.
   const [dragging, setDragging] = useState(false);
+  // Correction editing: whether the piano roll accepts note edits, whether any
+  // edit has been made (so the export is regenerated from the roll), and the
+  // instrument new notes are drawn with.
+  const [editing, setEditing] = useState(false);
+  const [edited, setEdited] = useState(false);
+  const [activeInstrument, setActiveInstrument] = useState<string | null>(null);
+  // Live mirrors read inside the canvas's stable event handlers.
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const activeInstrumentRef = useRef(activeInstrument);
+  activeInstrumentRef.current = activeInstrument;
+  // Debounce + cancellation for rebuilding the MIDI export from an edited roll.
+  const midiRegenTimer = useRef<number | null>(null);
+  const midiRegenAbort = useRef<AbortController | null>(null);
 
   const midiFilenameRef = useRef("transcription.mid");
   // Mirror of the selected conditioning set, read at submit time without
@@ -78,7 +94,7 @@ export function App() {
   const appStateRef = useRef(appState);
   appStateRef.current = appState;
 
-  const { transcribe, abort } = useTranscription({
+  const { transcribe, abort, setEditedMidi } = useTranscription({
     audio,
     rollRef,
     getConditioning: () => Array.from(condRef.current),
@@ -96,6 +112,21 @@ export function App() {
     setUserScrolled,
     midiFilenameRef,
   });
+  // Clear all correction-editing state (leaving edit mode, dropping the "edited"
+  // flag and the active draw instrument). Called whenever a new transcription
+  // starts or we return to the welcome screen.
+  function resetEditing() {
+    setEditing(false);
+    setEdited(false);
+    setActiveInstrument(null);
+    if (midiRegenTimer.current !== null) {
+      clearTimeout(midiRegenTimer.current);
+      midiRegenTimer.current = null;
+    }
+    midiRegenAbort.current?.abort();
+    midiRegenAbort.current = null;
+  }
+
   // Start transcribing the file picked on the welcome screen and switch views.
   // Called from a button click, so the AudioContext unlock inside `transcribe`
   // still happens under a user gesture.
@@ -103,8 +134,55 @@ export function App() {
     if (selectedFile === null) return;
     // Drop any leftover file error from a previous failed attempt.
     setError(null);
+    resetEditing();
     setScreen("transcribe");
     transcribe(selectedFile);
+  }
+
+  // Rebuild the exported MIDI from the roll's current (edited) notes. Debounced
+  // so a flurry of drags collapses into one request; the previous request is
+  // aborted so out-of-order responses can't overwrite a newer export.
+  function regenerateMidi() {
+    const roll = rollRef.current;
+    if (!roll) return;
+    midiRegenAbort.current?.abort();
+    const controller = new AbortController();
+    midiRegenAbort.current = controller;
+    const notes = roll.getNotes().map((n) => ({
+      pitch: n.pitch,
+      start: n.start,
+      end: n.end,
+      instrument: n.instrument,
+    }));
+    exportMidi(notes, controller.signal)
+      .then((blob) => {
+        if (!controller.signal.aborted) setEditedMidi(blob);
+      })
+      .catch(() => {
+        // Keep the previous MIDI on failure (network / aborted) — the roll and
+        // audio still reflect the edit; only the download lags.
+      });
+  }
+
+  // Fired by the roll after any committed edit: re-sync playback to the edited
+  // notes immediately, mark the export dirty, and schedule a MIDI rebuild.
+  function handleRollEdit() {
+    const roll = rollRef.current;
+    if (!roll) return;
+    audio.setNotes(
+      roll.getNotes().map((n) => ({
+        instrument: n.instrument,
+        pitch: n.pitch,
+        start: n.start,
+        end: n.end,
+      })),
+    );
+    setEdited(true);
+    if (midiRegenTimer.current !== null) clearTimeout(midiRegenTimer.current);
+    midiRegenTimer.current = window.setTimeout(() => {
+      midiRegenTimer.current = null;
+      regenerateMidi();
+    }, 400);
   }
 
   // Tear down the current transcription (in-flight or finished) and return to
@@ -122,6 +200,7 @@ export function App() {
     setMidiUrl(null);
     setMidiBlob(null);
     setUserScrolled(false);
+    resetEditing();
     setAppState("idle");
     setScreen("welcome");
   }
@@ -168,6 +247,26 @@ export function App() {
   useEffect(() => {
     document.body.dataset.state = appState;
   }, [appState]);
+
+  // Push edit mode into the roll. Leaving edit mode also drops any selection,
+  // and flushes any still-pending MIDI rebuild so a download right after
+  // "Done editing" reflects the final notes.
+  useEffect(() => {
+    rollRef.current?.setEditable(editing);
+    if (!editing && midiRegenTimer.current !== null) {
+      clearTimeout(midiRegenTimer.current);
+      midiRegenTimer.current = null;
+      regenerateMidi();
+    }
+  }, [editing]);
+
+  // Default the draw instrument to the first detected one, so a freshly-entered
+  // edit session can add notes without first picking an instrument.
+  useEffect(() => {
+    if (activeInstrument === null && instruments.length > 0) {
+      setActiveInstrument(instruments[0]);
+    }
+  }, [instruments, activeInstrument]);
 
   // Drag & drop works anywhere on the page; a fullscreen overlay (CSS, keyed off
   // `body.drag`) shows while a file is being dragged. dragenter/dragleave fire
@@ -359,11 +458,45 @@ export function App() {
                 setUserScrolled(true);
               }
             }}
+            canEdit={appState === "done"}
+            editing={editing}
+            onToggleEditing={() => setEditing((v) => !v)}
           />
 
-          <PianoRollCanvas rollRef={rollRef} audio={audio} setUserScrolled={setUserScrolled} />
+          <PianoRollCanvas
+            rollRef={rollRef}
+            audio={audio}
+            setUserScrolled={setUserScrolled}
+            editingRef={editingRef}
+            activeInstrumentRef={activeInstrumentRef}
+            onAdoptInstrument={setActiveInstrument}
+            onEdit={handleRollEdit}
+          />
 
-          <InstrumentList instruments={instruments} given={condSelected} audio={audio} rollRef={rollRef} />
+          <InstrumentList
+            instruments={instruments}
+            given={condSelected}
+            audio={audio}
+            rollRef={rollRef}
+            editing={editing}
+            activeInstrument={activeInstrument}
+            onSetActive={setActiveInstrument}
+          />
+
+          {editing && (
+            <p className="col-span-full -mt-1 rounded-card border border-line bg-surface px-3.5 py-2 text-xs leading-relaxed text-muted">
+              <strong className="text-content">Editing</strong> — drag a note to
+              move it, drag its right edge to resize, drag empty space (or
+              double-click) to add a{" "}
+              <span className="text-content">
+                {activeInstrument ? label(activeInstrument) : "…"}
+              </span>{" "}
+              note,
+              and press <kbd>Delete</kbd> to remove. <kbd>⌘/Ctrl</kbd>+
+              <kbd>Z</kbd> undoes. Pick a different instrument in the list to draw
+              with it.{edited && " Export reflects your edits."}
+            </p>
+          )}
 
           {/* Below the roll: the transcription job itself — progress, export,
               and starting over. */}
