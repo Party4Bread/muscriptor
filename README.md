@@ -317,6 +317,30 @@ a WAV onto the page.
   `/auralize` endpoint uses, served by the app itself from `/soundfonts/`
   (cached server-side), no third-party CDN.
 
+### Correcting the transcription
+
+Once a transcription finishes, the piano roll is editable — no model needed
+for these edits, they happen entirely in the browser and the exports (MIDI and
+WAV) rebuild from your corrected notes:
+
+- **Edit notes** — toggle it on, then drag a note to move it (pitch + time),
+  drag its right edge to resize, drag empty space (or double-click) to add a
+  note with the instrument selected in the list, and press <kbd>Delete</kbd> to
+  remove the selection. Playback follows your edits live.
+
+For deeper fixes you can steer the model itself — **interactive re-decoding**:
+
+- **Re-decode** — pick a 5-second chunk, inspect its exact decoded token stream,
+  click the token to cut at, choose a new instrument, and regenerate the rest of
+  that chunk from the kept tokens as a forced prefix. The new notes replace that
+  window in the roll. This drives the same generation path as a normal
+  transcription (`LMModel.generate` with a forced prompt + per-chunk instrument
+  conditioning), exposed over `POST /redecode/{job}/chunk/{i}`; the server
+  retains each run's per-chunk tokens and decoded audio under the job id it
+  streams at the start of `/transcribe`.
+
+<kbd>⌘/Ctrl</kbd>+<kbd>Z</kbd> undoes any edit or re-decode.
+
 ## License
 
 The code in this repository is released under the [MIT license](LICENSE).

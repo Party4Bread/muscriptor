@@ -221,3 +221,83 @@ def test_render_tokens_labels_and_times():
     assert out[1]["time"] == pytest.approx(5.1)
     assert out[2]["label"] == "note-on"
     assert out[3]["label"] == "pitch 60 · C4"
+
+
+def _redecode_model():
+    """A TranscriptionModel with a real tokenizer + a scripted `generate`.
+
+    `_build_conditions` only constructs dataclasses (no model forward), so a
+    stub LM whose `generate` echoes the forced prompt and then emits a couple of
+    scripted tokens is enough to exercise the whole redecode_chunk wiring
+    hermetically. `captured` records the args generate was called with.
+    """
+    from muscriptor.tokenizer.mt3 import MT3Tokenizer
+    from muscriptor.transcription_model import TranscriptionModel
+
+    tok = MT3Tokenizer(instrument_vocabulary="MT3_FULL_PLUS", max_shift_steps=1001)
+    captured: dict = {}
+
+    def idx(etype, value):
+        return next(i for i, e in enumerate(tok._vocab) if e.type == etype and e.value == value)
+
+    # Scripted suffix appended after the (echoed) prompt: a pitch, then EOS.
+    suffix = [idx("pitch", 60), tok.eos_id]
+
+    def generate(prompt=None, conditions=None, **kwargs):
+        captured["prompt"] = None if prompt is None else prompt.tolist()
+        captured["conditions"] = conditions
+        seq = (prompt[0].tolist() if prompt is not None else []) + suffix
+        for t in seq:
+            yield torch.tensor([t])
+
+    model = TranscriptionModel(
+        model=SimpleNamespace(generate=generate),
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    return model, tok, captured, idx
+
+
+def test_redecode_chunk_forces_prefix_and_conditions():
+    model, tok, captured, idx = _redecode_model()
+    # A valid chunk prefix: empty tie-prologue, then a note-onset preamble.
+    prompt = [idx("tie", 0), idx("shift", 5), idx("program", 0), idx("velocity", 1)]
+    wav = torch.zeros(1, 16000 * 5)  # exactly one 5-second chunk
+
+    tokens, events = model.redecode_chunk(
+        wav, chunk_index=0, prompt_tokens=prompt, instruments=["acoustic_piano"]
+    )
+
+    # The prefix is forced verbatim; the scripted pitch is appended; EOS dropped.
+    assert tokens == prompt + [idx("pitch", 60)]
+    assert captured["prompt"] == [prompt]
+    # The new instrument reaches the conditioning as its group id ("0").
+    (cond,) = captured["conditions"]
+    assert cond.text["instrument_group"] == "0"
+    # The regenerated pitch decodes to an acoustic-piano note.
+    from muscriptor.events import NoteEndEvent, NoteStartEvent
+
+    starts = [e for e in events if isinstance(e, NoteStartEvent)]
+    assert len(starts) == 1
+    assert starts[0].pitch == 60
+    assert starts[0].instrument == "acoustic_piano"
+    assert any(isinstance(e, NoteEndEvent) for e in events)
+
+
+def test_redecode_chunk_no_prompt_generates_from_scratch():
+    model, tok, captured, idx = _redecode_model()
+    wav = torch.zeros(1, 16000 * 5)
+    tokens, _ = model.redecode_chunk(wav, chunk_index=0, prompt_tokens=[])
+    # No prompt → generate gets prompt=None and only the scripted suffix returns.
+    assert captured["prompt"] is None
+    assert tokens == [idx("pitch", 60)]
+    # Unconditioned: no instrument group set.
+    (cond,) = captured["conditions"]
+    assert cond.text["instrument_group"] is None
+
+
+def test_redecode_chunk_out_of_range_raises():
+    model, *_ = _redecode_model()
+    wav = torch.zeros(1, 16000 * 5)  # one chunk → index 1 is out of range
+    with pytest.raises(ValueError, match="out of range"):
+        model.redecode_chunk(wav, chunk_index=1, prompt_tokens=[])

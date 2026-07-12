@@ -217,23 +217,29 @@ export function PianoRollCanvas(props: {
       roll.commitEdit(true);
     };
 
-    // Delete / undo / redo, active only in edit mode and never while a form
-    // control is focused (so the export menu etc. keep their native keys).
+    // Undo / redo work whenever the roll has history — so a re-decode can be
+    // undone without first entering edit mode. Delete / Escape act on the
+    // selection and stay gated to edit mode. Never fires while a form control
+    // is focused (so the export menu etc. keep their native keys).
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!editingRef.current) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "BUTTON" || tag === "SELECT" || tag === "TEXTAREA") return;
       const mod = e.metaKey || e.ctrlKey;
-      if ((e.key === "Delete" || e.key === "Backspace") && roll.selectionSize > 0) {
-        e.preventDefault();
-        roll.deleteSelected();
-      } else if (mod && (e.key === "z" || e.key === "Z")) {
+      if (mod && (e.key === "z" || e.key === "Z")) {
         e.preventDefault();
         if (e.shiftKey) roll.redo();
         else roll.undo();
-      } else if (mod && (e.key === "y" || e.key === "Y")) {
+        return;
+      }
+      if (mod && (e.key === "y" || e.key === "Y")) {
         e.preventDefault();
         roll.redo();
+        return;
+      }
+      if (!editingRef.current) return;
+      if ((e.key === "Delete" || e.key === "Backspace") && roll.selectionSize > 0) {
+        e.preventDefault();
+        roll.deleteSelected();
       } else if (e.key === "Escape") {
         roll.clearSelection();
       }
