@@ -78,6 +78,9 @@ export interface ChunkTokens {
 /** Result of a re-decode: the new token stream plus the chunk's note events. */
 export interface RedecodeResult extends ChunkTokens {
   notes: NoteEventMsg[];
+  /** Every chunk that was re-decoded — more than one when the change cascaded
+   *  across a boundary that a note sustained over. `next_seek` spans them all. */
+  redecoded_chunks: number[];
 }
 
 async function jsonOrThrow<T>(resp: Response): Promise<T> {

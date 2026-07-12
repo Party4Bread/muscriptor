@@ -390,7 +390,8 @@ def test_redecode_run_ok(tmp_path):
     )
     end = NoteEndEvent(end_time=0.4, start_event=start)
     model = make_model(num_chunks=2)
-    model.redecode_chunk.return_value = ([1, 2, 3], [start, end])
+    # redecode returns (new_tokens_by_chunk, events, last_chunk).
+    model.redecode.return_value = ({0: [1, 2, 3]}, [start, end], 0)
     model.render_tokens.return_value = [{"index": 0, "label": "program 27"}]
     client = TestClient(create_app(model))
     job_id = _mint_job(client, tmp_path, num_chunks=2)
@@ -402,13 +403,36 @@ def test_redecode_run_ok(tmp_path):
     assert resp.status_code == 200
     body = resp.json()
     assert body["seek"] == 0.0 and body["next_seek"] == 5.0
+    assert body["redecoded_chunks"] == [0]  # no cascade
     assert body["notes"] == [event_to_dict(start), event_to_dict(end)]
     assert body["tokens"] == model.render_tokens.return_value
     # The chunk index, forced prefix, and instruments reach the model.
-    args = model.redecode_chunk.call_args.args
-    assert args[1] == 0  # chunk index
+    args = model.redecode.call_args.args
+    assert args[1] == 0  # start chunk
     assert args[2] == []  # empty prefix (no tokens captured by the mock)
     assert args[3] == ["clean_electric_guitar"]
+
+
+def test_redecode_run_cascades_to_following_chunks(tmp_path):
+    """When the change affects the next chunk, redecode() reports the wider
+    window and every re-decoded chunk's tokens are persisted."""
+    start = NoteStartEvent(pitch=60, start_time=0.1, index=0, instrument="voice")
+    end = NoteEndEvent(end_time=7.0, start_event=start)  # crosses into chunk 1
+    model = make_model(num_chunks=3)
+    model.redecode.return_value = ({0: [1, 2], 1: [3, 4]}, [start, end], 1)
+    model.render_tokens.return_value = [{"index": 0, "label": "x"}]
+    client = TestClient(create_app(model))
+    job_id = _mint_job(client, tmp_path, num_chunks=3)
+
+    resp = client.post(
+        f"/redecode/{job_id}/chunk/0", json={"cut": 0, "instruments": ["voice"]}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    # last_chunk == 1 of 3 → the replaced window runs to the start of chunk 2.
+    assert body["seek"] == 0.0
+    assert body["next_seek"] == 10.0
+    assert body["redecoded_chunks"] == [0, 1]
 
 
 def test_redecode_run_unknown_instrument_is_400(tmp_path):

@@ -339,6 +339,14 @@ For deeper fixes you can steer the model itself — **interactive re-decoding**:
   retains each run's per-chunk tokens and decoded audio under the job id it
   streams at the start of `/transcribe`.
 
+  Chunks are decoded independently, but a note that sustains across a chunk
+  boundary couples them (it reappears in the next chunk's *tie prologue*). So
+  when a re-decode changes the notes sustained across its boundary, the change
+  is carried into the following chunk, which is re-decoded too (under the same
+  instrument), cascading until a boundary with nothing ringing over it — or the
+  end of the piece. A change that doesn't cross a boundary stays within its one
+  chunk.
+
 <kbd>⌘/Ctrl</kbd>+<kbd>Z</kbd> undoes any edit or re-decode.
 
 ## License
