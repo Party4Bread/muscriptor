@@ -25,7 +25,20 @@ type ProgressMsg = {
   completed: number; // chunks transcribed so far
   total: number; // total chunks
 };
-type StreamedEvent = StartEvent | EndEvent | MidiEvent | ProgressMsg;
+type JobMsg = {
+  type: "job";
+  id: string; // opaque job id for interactive re-decode
+  chunks: number; // number of 5-second chunks
+  segment: number; // chunk duration in seconds
+};
+type StreamedEvent = StartEvent | EndEvent | MidiEvent | ProgressMsg | JobMsg;
+
+/** The retained transcription job that interactive re-decode operates on. */
+export interface TranscriptionJob {
+  id: string;
+  chunks: number;
+  segment: number;
+}
 
 export type AppState = "idle" | "transcribing" | "done" | "error";
 
@@ -49,6 +62,8 @@ export interface TranscriptionDeps {
   setMidiBlob: (blob: Blob | null) => void;
   /** Source audio file, re-uploaded to /auralize alongside the MIDI. */
   setCurrentFile: (file: File | null) => void;
+  /** The re-decode job id + chunk layout, or null once torn down. */
+  setJob: (job: TranscriptionJob | null) => void;
   setUserScrolled: (v: boolean) => void;
   /** Mutated so the download anchor can name the saved file. */
   midiFilenameRef: RefObject<string>;
@@ -72,6 +87,7 @@ export function useTranscription(deps: TranscriptionDeps) {
     setMidiUrl,
     setMidiBlob,
     setCurrentFile,
+    setJob,
     setUserScrolled,
     midiFilenameRef,
   } = deps;
@@ -98,6 +114,7 @@ export function useTranscription(deps: TranscriptionDeps) {
     setInstruments([]);
     openNotesRef.current.clear();
     audio.reset();
+    setJob(null);
     setUserScrolled(false);
   }
 
@@ -199,6 +216,11 @@ export function useTranscription(deps: TranscriptionDeps) {
         if (ev.type === "progress") {
           // Coarse chunk anchor — the estimator smooths it into the live bar.
           progress.onAnchor(ev.completed, ev.total, performance.now());
+          continue;
+        }
+        if (ev.type === "job") {
+          // Enables interactive re-decode of any chunk once this run is done.
+          setJob({ id: ev.id, chunks: ev.chunks, segment: ev.segment });
           continue;
         }
         onEvent(ev);

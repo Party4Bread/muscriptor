@@ -51,6 +51,81 @@ export async function exportMidi(
   return resp.blob();
 }
 
+/** One decoded token, annotated by the server for the inspector UI. */
+export interface RenderedToken {
+  index: number;
+  id: number;
+  type: string;
+  value: number;
+  label: string;
+  /** Absolute time (s) the decode state machine is at when this token fires. */
+  time: number;
+}
+
+/** A note event as re-decode returns it (same shape as the /transcribe stream). */
+export type NoteEventMsg =
+  | { type: "start"; pitch: number; start_time: number; index: number; instrument: string }
+  | { type: "end"; end_time: number; start_event_index: number };
+
+/** A chunk's token stream + the time window it covers. */
+export interface ChunkTokens {
+  index: number;
+  seek: number;
+  next_seek: number | null;
+  tokens: RenderedToken[];
+}
+
+/** Result of a re-decode: the new token stream plus the chunk's note events. */
+export interface RedecodeResult extends ChunkTokens {
+  notes: NoteEventMsg[];
+}
+
+async function jsonOrThrow<T>(resp: Response): Promise<T> {
+  if (!resp.ok) {
+    let detail: string | undefined;
+    try {
+      const body = await resp.json();
+      if (body && typeof body.detail === "string") detail = body.detail;
+    } catch {
+      // Non-JSON body — leave detail unset.
+    }
+    throw new TranscribeError(`server returned ${resp.status}`, {
+      userMessage: detail,
+      status: resp.status,
+    });
+  }
+  return resp.json() as Promise<T>;
+}
+
+/** Fetch the retained token stream for one chunk of a transcription job. */
+export async function fetchChunkTokens(
+  jobId: string,
+  index: number,
+  signal?: AbortSignal,
+): Promise<ChunkTokens> {
+  return jsonOrThrow(await fetch(`/redecode/${jobId}/chunk/${index}`, { signal }));
+}
+
+/**
+ * Re-decode a chunk: keep `cut` prefix tokens, regenerate the rest under
+ * `instruments` (empty = unconditioned). Returns the new tokens + note events.
+ */
+export async function redecodeChunk(
+  jobId: string,
+  index: number,
+  body: { cut: number; instruments: string[] },
+  signal?: AbortSignal,
+): Promise<RedecodeResult> {
+  return jsonOrThrow(
+    await fetch(`/redecode/${jobId}/chunk/${index}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+  );
+}
+
 /** Stream SSE `data:` JSON payloads from a POST upload of `file`. */
 export async function* streamTranscribe(
   url: string,
