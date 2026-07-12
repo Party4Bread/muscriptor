@@ -594,41 +594,37 @@ class TranscriptionModel:
             return "tie"
         return etype
 
-    @torch.no_grad()
-    def redecode_chunk(
-        self,
-        wav: torch.Tensor,
-        chunk_index: int,
-        prompt_tokens: list[int],
-        instruments: list[str] | None = None,
-        use_sampling: bool = False,
-        temperature: float = 1.0,
-        cfg_coef: float = 1.0,
-        max_gen_len: int = 2000,
-    ) -> tuple[list[int], list[NoteStartEvent | NoteEndEvent]]:
-        """Re-decode a single 5-second chunk from a forced token prefix.
-
-        ``prompt_tokens`` (a prefix of the chunk's original token list) is kept
-        verbatim; generation continues from there under ``instruments`` as the
-        new conditioning, so the tail of the chunk is re-rolled as the chosen
-        instrument. Returns the full new token list (prefix + regenerated,
-        EOS excluded) and the decoded note events for the chunk — every note's
-        onset lands inside this chunk's time window, so the caller can splice
-        them in by replacing that window.
-        """
-        segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
-        total_chunks = self.num_chunks(wav.shape[-1])
-        if not 0 <= chunk_index < total_chunks:
-            raise ValueError(
-                f"chunk_index {chunk_index} out of range [0, {total_chunks})"
-            )
-        seek_time = chunk_index * _SEGMENT_DURATION
-        next_seek_time = (
+    def _chunk_window(
+        self, chunk_index: int, total_chunks: int
+    ) -> tuple[float, float | None]:
+        """(seek, next_seek) times bounding a chunk; next is None for the last."""
+        seek = chunk_index * _SEGMENT_DURATION
+        next_seek = (
             (chunk_index + 1) * _SEGMENT_DURATION
             if chunk_index + 1 < total_chunks
             else None
         )
+        return seek, next_seek
 
+    @torch.no_grad()
+    def _generate_chunk_tokens(
+        self,
+        wav: torch.Tensor,
+        chunk_index: int,
+        prompt_tokens: list[int],
+        instruments: list[str] | None,
+        use_sampling: bool = False,
+        temperature: float = 1.0,
+        cfg_coef: float = 1.0,
+        max_gen_len: int = 2000,
+    ) -> list[int]:
+        """Generate one chunk's tokens (EOS excluded), forcing ``prompt_tokens``.
+
+        The chunk's audio is conditioned on ``instruments`` (None = the model's
+        own choice); ``prompt_tokens`` is kept verbatim and generation continues
+        from there. Pure generation — no note decoding.
+        """
+        segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
         start = chunk_index * segment_samples
         chunk = wav[:, start : start + segment_samples].to(self._device)
         if chunk.shape[-1] < segment_samples:
@@ -663,7 +659,73 @@ class TranscriptionModel:
             if tok == eos_id:
                 break
             tokens.append(tok)
+        return tokens
 
+    def _decode_chunks(
+        self,
+        tokens_by_chunk: dict[int, list[int]],
+        order: list[int],
+        total_chunks: int,
+    ) -> list[NoteStartEvent | NoteEndEvent]:
+        """Decode the given chunks, in ``order``, as one continuous stream so
+        notes sustained across chunk boundaries reconstruct correctly (the tie
+        prologue of chunk N+1 is threaded against chunk N's still-open notes).
+        ``total_chunks`` is the piece's chunk count, used for each chunk's real
+        next-seek (so only the true final chunk gets the min-duration fallback).
+        """
+        stream: list = []
+        for c in order:
+            seek, next_seek = self._chunk_window(c, total_chunks)
+            stream.append(ChunkBoundary(seek, next_seek))
+            stream.extend(tokens_by_chunk[c])
+        events = list(
+            decode_model_tokens(
+                iter(stream),
+                self._tokenizer._vocab,
+                self._instrument_for_program,
+                frame_rate=self._tokenizer.frame_rate,
+            )
+        )
+        return [e for e in events if isinstance(e, (NoteStartEvent, NoteEndEvent))]
+
+    @torch.no_grad()
+    def redecode_chunk(
+        self,
+        wav: torch.Tensor,
+        chunk_index: int,
+        prompt_tokens: list[int],
+        instruments: list[str] | None = None,
+        use_sampling: bool = False,
+        temperature: float = 1.0,
+        cfg_coef: float = 1.0,
+        max_gen_len: int = 2000,
+    ) -> tuple[list[int], list[NoteStartEvent | NoteEndEvent]]:
+        """Re-decode a single 5-second chunk from a forced token prefix.
+
+        ``prompt_tokens`` (a prefix of the chunk's original token list) is kept
+        verbatim; generation continues from there under ``instruments`` as the
+        new conditioning, so the tail of the chunk is re-rolled as the chosen
+        instrument. Returns the full new token list (prefix + regenerated,
+        EOS excluded) and the decoded note events for the chunk — every note's
+        onset lands inside this chunk's time window, so the caller can splice
+        them in by replacing that window.
+        """
+        total_chunks = self.num_chunks(wav.shape[-1])
+        if not 0 <= chunk_index < total_chunks:
+            raise ValueError(
+                f"chunk_index {chunk_index} out of range [0, {total_chunks})"
+            )
+        seek_time, next_seek_time = self._chunk_window(chunk_index, total_chunks)
+        tokens = self._generate_chunk_tokens(
+            wav,
+            chunk_index,
+            prompt_tokens,
+            instruments,
+            use_sampling,
+            temperature,
+            cfg_coef,
+            max_gen_len,
+        )
         events = list(
             decode_model_tokens(
                 iter([ChunkBoundary(seek_time, next_seek_time), *tokens]),
@@ -672,12 +734,126 @@ class TranscriptionModel:
                 frame_rate=self._tokenizer.frame_rate,
             )
         )
-        # decode_model_tokens only ever yields note events here (no ProgressEvent
-        # in the input), but keep the type narrow for callers.
         note_events = [
             e for e in events if isinstance(e, (NoteStartEvent, NoteEndEvent))
         ]
         return tokens, note_events
+
+    def sustained_set(self, tokens: list[int]) -> set[tuple[int, int]]:
+        """(program, pitch) pairs left sounding at the end of a chunk's tokens.
+
+        These are exactly the notes that carry across the chunk boundary via the
+        next chunk's tie prologue, so comparing this set before/after a re-decode
+        tells whether the change affects the following chunk. Notes that only
+        pass *through* a chunk (onset in an earlier chunk, never re-onset here)
+        aren't counted — they don't change when this chunk is re-decoded.
+        """
+        vocab = self._tokenizer._vocab
+        open_set: set[tuple[int, int]] = set()
+        program_state: int | None = None
+        velocity_state: int | None = None
+        in_prologue = True
+        for tid in tokens:
+            event = vocab[tid]
+            etype = event.type
+            if in_prologue:
+                # Skip the tie prologue: it lists notes sustained *into* this
+                # chunk, which we don't attribute to this chunk's own decode.
+                if etype in ("tie", "shift"):
+                    in_prologue = False
+                    if etype == "shift":
+                        continue
+                else:
+                    continue
+            if etype == "program":
+                program_state = event.value
+            elif etype == "velocity":
+                velocity_state = event.value
+            elif (
+                etype == "pitch"
+                and program_state is not None
+                and velocity_state is not None
+            ):
+                key = (program_state, event.value)
+                if velocity_state > 0:
+                    open_set.add(key)
+                else:
+                    open_set.discard(key)
+            # drums are instantaneous — they never sustain across a boundary.
+        return open_set
+
+    @torch.no_grad()
+    def redecode(
+        self,
+        wav: torch.Tensor,
+        start_chunk: int,
+        prompt_tokens: list[int],
+        instruments: list[str] | None,
+        prior_tokens: dict[int, list[int]],
+        use_sampling: bool = False,
+        temperature: float = 1.0,
+        cfg_coef: float = 1.0,
+    ) -> tuple[dict[int, list[int]], list[NoteStartEvent | NoteEndEvent], int]:
+        """Re-decode from ``start_chunk``, cascading only as far as the change
+        actually propagates.
+
+        ``start_chunk`` is regenerated from ``prompt_tokens`` under
+        ``instruments``. If that changes the set of notes sustained across its
+        end boundary (compared with ``prior_tokens``), the *following* chunk is
+        affected — so it is re-decoded too (fully, under the same
+        ``instruments``), and so on, until a chunk's boundary sustained-set is
+        unchanged (the effect has died out) or the piece ends. A change that
+        doesn't cross the boundary re-decodes just the one chunk.
+
+        Returns ``(new_tokens_by_chunk, note_events, last_chunk)`` — the note
+        events span [start_chunk, last_chunk]'s time window, decoded as one
+        stream so cross-boundary sustains are correct.
+        """
+        total_chunks = self.num_chunks(wav.shape[-1])
+        if not 0 <= start_chunk < total_chunks:
+            raise ValueError(
+                f"start_chunk {start_chunk} out of range [0, {total_chunks})"
+            )
+
+        new_tokens: dict[int, list[int]] = {}
+        idx = start_chunk
+        prompt = prompt_tokens
+        while idx < total_chunks:
+            tokens = self._generate_chunk_tokens(
+                wav, idx, prompt, instruments, use_sampling, temperature, cfg_coef
+            )
+            new_tokens[idx] = tokens
+            affects_next = self.sustained_set(tokens) != self.sustained_set(
+                prior_tokens.get(idx, [])
+            )
+            last_chunk = idx
+            idx += 1
+            prompt = []  # only start_chunk keeps a forced prefix
+            if not affects_next:
+                break
+
+        # Decode [start_chunk, last_chunk] as one stream. If the range doesn't
+        # reach the end of the piece, append the following chunk's *existing*
+        # tokens as a read-only "closing" chunk: its tie prologue closes any note
+        # still sounding at last_chunk's boundary at the right time, instead of
+        # the min-duration fallback a truncated final chunk would apply. Then keep
+        # only notes whose onset lands in the replaced window [start, window_end).
+        _, window_end = self._chunk_window(last_chunk, total_chunks)
+        order = list(range(start_chunk, last_chunk + 1))
+        decode_tokens = dict(new_tokens)
+        if window_end is not None:
+            closing = last_chunk + 1
+            decode_tokens[closing] = prior_tokens.get(closing, [])
+            order.append(closing)
+        events = self._decode_chunks(decode_tokens, order, total_chunks)
+        if window_end is not None:
+            events = [
+                e
+                for e in events
+                if (e if isinstance(e, NoteStartEvent) else e.start_event).start_time
+                < window_end
+            ]
+        return new_tokens, events, last_chunk
 
     # ------------------------------------------------------------------
     def transcribe_to_midi(

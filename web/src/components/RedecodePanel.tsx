@@ -68,6 +68,7 @@ export function RedecodePanel(props: {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const fetchAbort = useRef<AbortController | null>(null);
 
   // Clamp the selected chunk if the job changes to one with fewer chunks.
@@ -100,6 +101,7 @@ export function RedecodePanel(props: {
     fetchAbort.current = controller;
     setLoading(true);
     setError(null);
+    setNotice(null);
     fetchChunkTokens(job.id, chunk, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
@@ -134,6 +136,7 @@ export function RedecodePanel(props: {
     if (!roll || tokens === null) return;
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
       const res = await redecodeChunk(job.id, chunk, { cut, instruments });
       roll.replaceNotesInWindow(res.seek, res.next_seek, eventsToNotes(res.notes));
@@ -141,6 +144,13 @@ export function RedecodePanel(props: {
       setChunkRange({ seek: res.seek, next: res.next_seek });
       // Keep the cut where it was so repeated re-rolls from the same point are easy.
       setCut((c) => Math.min(c, res.tokens.length));
+      // A note sustaining across a boundary pulls following chunks in too.
+      const n = res.redecoded_chunks.length;
+      setNotice(
+        n > 1
+          ? `A sustained note carried the change forward — re-decoded ${n} chunks (${res.redecoded_chunks[0] + 1}–${res.redecoded_chunks[n - 1] + 1}).`
+          : null,
+      );
     } catch (e) {
       setError(
         e instanceof TranscribeError && e.userMessage
@@ -286,6 +296,7 @@ export function RedecodePanel(props: {
               : `Re-decode from token ${cut}`}
         </button>
         {error && <span className="text-xs text-[#ff6b8a]">{error}</span>}
+        {notice && <span className="text-xs text-accent">{notice}</span>}
         <span className="text-xs text-faint">
           Keeps {cut} token{cut === 1 ? "" : "s"} as a forced prefix.
         </span>

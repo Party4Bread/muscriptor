@@ -467,24 +467,33 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     status_code=503, detail="server busy: try again shortly"
                 )
             try:
-                return model.redecode_chunk(
-                    job["wav"], index, prompt, req.instruments or None
+                return model.redecode(
+                    job["wav"],
+                    index,
+                    prompt,
+                    req.instruments or None,
+                    job["tokens"],
                 )
             finally:
                 transcribe_lock.release()
 
         try:
-            tokens, events = await asyncio.to_thread(run)
+            new_tokens, events, last_chunk = await asyncio.to_thread(run)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
-        job["tokens"][index] = tokens
-        seek, next_seek = _chunk_window(job, index)
+        # Persist every re-decoded chunk's tokens; the change may have cascaded
+        # past `index` when a sustained note crossed a chunk boundary.
+        job["tokens"].update(new_tokens)
+        seek, _ = _chunk_window(job, index)
+        _, window_end = _chunk_window(job, last_chunk)
         return {
             "index": index,
             "seek": seek,
-            "next_seek": next_seek,
-            "tokens": model.render_tokens(tokens, seek),
+            # The replaced window spans every re-decoded chunk (None = to the end).
+            "next_seek": window_end,
+            "redecoded_chunks": sorted(new_tokens.keys()),
+            "tokens": model.render_tokens(new_tokens[index], seek),
             "notes": [event_to_dict(e) for e in events],
         }
 

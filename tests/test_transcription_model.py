@@ -238,7 +238,9 @@ def _redecode_model():
     captured: dict = {}
 
     def idx(etype, value):
-        return next(i for i, e in enumerate(tok._vocab) if e.type == etype and e.value == value)
+        return next(
+            i for i, e in enumerate(tok._vocab) if e.type == etype and e.value == value
+        )
 
     # Scripted suffix appended after the (echoed) prompt: a pitch, then EOS.
     suffix = [idx("pitch", 60), tok.eos_id]
@@ -301,3 +303,147 @@ def test_redecode_chunk_out_of_range_raises():
     wav = torch.zeros(1, 16000 * 5)  # one chunk → index 1 is out of range
     with pytest.raises(ValueError, match="out of range"):
         model.redecode_chunk(wav, chunk_index=1, prompt_tokens=[])
+
+
+# ---------------------------------------------------------------------------
+# Cascading re-decode (cross-chunk tie coupling)
+# ---------------------------------------------------------------------------
+
+
+def _vocab_idx(tok):
+    return lambda etype, value: next(
+        i for i, e in enumerate(tok._vocab) if e.type == etype and e.value == value
+    )
+
+
+def test_sustained_set_tracks_open_notes_at_chunk_end():
+    model, tok, _, idx = _redecode_model()
+    # Opened and left open → sustained across the boundary.
+    assert model.sustained_set(
+        [
+            idx("tie", 0),
+            idx("shift", 5),
+            idx("program", 0),
+            idx("velocity", 1),
+            idx("pitch", 60),
+        ]
+    ) == {(0, 60)}
+    # Opened then closed within the chunk → not sustained.
+    assert (
+        model.sustained_set(
+            [
+                idx("tie", 0),
+                idx("program", 0),
+                idx("velocity", 1),
+                idx("pitch", 60),
+                idx("velocity", 0),
+                idx("pitch", 60),
+            ]
+        )
+        == set()
+    )
+    assert model.sustained_set([]) == set()
+
+
+def _scripted_redecode_model(scripts):
+    """A model whose `generate` yields a scripted token list per call (in order),
+    each terminated by EOS. Returns (model, idx-helper)."""
+    from muscriptor.tokenizer.mt3 import MT3Tokenizer
+    from muscriptor.transcription_model import TranscriptionModel
+
+    tok = MT3Tokenizer(instrument_vocabulary="MT3_FULL_PLUS", max_shift_steps=1001)
+    calls = iter(scripts)
+
+    def generate(prompt=None, conditions=None, **kwargs):
+        seq = (
+            (prompt[0].tolist() if prompt is not None else [])
+            + next(calls)
+            + [tok.eos_id]
+        )
+        for t in seq:
+            yield torch.tensor([t])
+
+    model = TranscriptionModel(
+        model=SimpleNamespace(generate=generate),
+        tokenizer=tok,
+        device=torch.device("cpu"),
+    )
+    return model, _vocab_idx(tok)
+
+
+def test_redecode_no_cross_chunk_effect_stays_in_one_chunk():
+    # chunk 0 opens then closes its note → nothing sustains → no cascade.
+    idx = _vocab_idx(
+        __import__("muscriptor.tokenizer.mt3", fromlist=["MT3Tokenizer"]).MT3Tokenizer(
+            "MT3_FULL_PLUS", max_shift_steps=1001
+        )
+    )
+    chunk0 = [
+        idx("tie", 0),
+        idx("program", 0),
+        idx("velocity", 1),
+        idx("pitch", 60),
+        idx("velocity", 0),
+        idx("pitch", 60),
+    ]
+    model, _ = _scripted_redecode_model([chunk0])
+    wav = torch.zeros(1, 16000 * 5 * 3)  # 3 chunks
+    new_tokens, events, last_chunk = model.redecode(
+        wav,
+        start_chunk=0,
+        prompt_tokens=[],
+        instruments=None,
+        prior_tokens={0: [], 1: [], 2: []},
+    )
+    assert last_chunk == 0
+    assert set(new_tokens.keys()) == {0}
+
+
+def test_redecode_cascades_while_a_note_sustains_across_the_boundary():
+    from muscriptor.events import NoteEndEvent, NoteStartEvent
+
+    tok = __import__(
+        "muscriptor.tokenizer.mt3", fromlist=["MT3Tokenizer"]
+    ).MT3Tokenizer("MT3_FULL_PLUS", max_shift_steps=1001)
+    idx = _vocab_idx(tok)
+    # chunk 0: opens (0,60) and leaves it ringing → affects chunk 1.
+    chunk0 = [
+        idx("tie", 0),
+        idx("shift", 5),
+        idx("program", 0),
+        idx("velocity", 1),
+        idx("pitch", 60),
+    ]
+    # chunk 1: opens then closes (0,62) → ends clean → cascade stops here.
+    chunk1 = [
+        idx("tie", 0),
+        idx("shift", 5),
+        idx("program", 0),
+        idx("velocity", 1),
+        idx("pitch", 62),
+        idx("velocity", 0),
+        idx("pitch", 62),
+    ]
+    model, _ = _scripted_redecode_model([chunk0, chunk1])
+    wav = torch.zeros(1, 16000 * 5 * 3)  # 3 chunks
+
+    new_tokens, events, last_chunk = model.redecode(
+        wav,
+        start_chunk=0,
+        prompt_tokens=[],
+        instruments=["voice"],
+        prior_tokens={0: [], 1: [], 2: []},
+    )
+    # The sustain in chunk 0 pulled the re-decode into chunk 1; chunk 1 ends
+    # clean so it stops there (chunk 2 is untouched).
+    assert last_chunk == 1
+    assert set(new_tokens.keys()) == {0, 1}
+
+    starts = {e.pitch: e for e in events if isinstance(e, NoteStartEvent)}
+    assert set(starts) == {60, 62}
+    # The crossing note (pitch 60) is closed at the chunk boundary (~5.0s) by
+    # chunk 1's tie prologue — NOT truncated to a min-duration blip.
+    end60 = next(
+        e for e in events if isinstance(e, NoteEndEvent) and e.start_event.pitch == 60
+    )
+    assert end60.end_time > 4.9
