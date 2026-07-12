@@ -24,6 +24,7 @@ from typing import Annotated
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
@@ -63,6 +64,48 @@ def event_to_dict(ev: NoteStartEvent | NoteEndEvent) -> dict:
         "end_time": ev.end_time,
         "start_event_index": ev.start_event_index,
     }
+
+
+class ExportNote(BaseModel):
+    """One note in an /export-midi request — the corrected piano-roll geometry.
+
+    Mirrors the fields the web UI keeps per note: MIDI pitch, onset/offset in
+    seconds, and the instrument-group name (or ``"drums"``). Velocity isn't
+    modelled — the tokenizer doesn't preserve it, so exports use a fixed value.
+    """
+
+    pitch: int
+    start: float
+    end: float
+    instrument: str
+
+
+class ExportRequest(BaseModel):
+    notes: list[ExportNote]
+
+
+def export_notes_to_events(
+    notes: list[ExportNote],
+) -> list[NoteStartEvent | NoteEndEvent]:
+    """Rebuild a NoteStart/NoteEnd stream from edited piano-roll notes.
+
+    Each note becomes a start event (given a fresh index) immediately followed
+    by its matching end event, so the result can be handed straight to
+    :meth:`TranscriptionModel.events_to_midi_bytes` — the same assembly path the
+    live transcription uses, so an edited export goes through the identical
+    note-cleanup and instrument→program mapping.
+    """
+    events: list[NoteStartEvent | NoteEndEvent] = []
+    for index, note in enumerate(notes):
+        start = NoteStartEvent(
+            pitch=note.pitch,
+            start_time=note.start,
+            index=index,
+            instrument=note.instrument,
+        )
+        events.append(start)
+        events.append(NoteEndEvent(end_time=note.end, start_event=start))
+    return events
 
 
 def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> FastAPI:
@@ -270,6 +313,30 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                     os.unlink(p)
 
         return Response(content=wav_bytes, media_type="audio/wav")
+
+    @app.post("/export-midi")
+    async def export_midi(req: ExportRequest) -> Response:
+        """Serialize an edited set of notes into a MIDI file.
+
+        The web UI's correction editor keeps the working transcription as a
+        plain list of notes; when the user tweaks it (moves, deletes, or draws
+        notes) the original server-built MIDI is stale. This rebuilds the file
+        from the current notes, reusing the exact assembly path so the bytes
+        match what a fresh transcription of the same notes would produce.
+        """
+        events = export_notes_to_events(req.notes)
+        try:
+            midi_bytes = await asyncio.to_thread(
+                model.events_to_midi_bytes, iter(events)
+            )
+        except ValueError as e:
+            # e.g. an unknown instrument name that maps to no GM program.
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return Response(
+            content=midi_bytes,
+            media_type="audio/midi",
+            headers={"Content-Disposition": 'attachment; filename="transcription.mid"'},
+        )
 
     if web_dir is not None:
         web_path = Path(web_dir)

@@ -110,14 +110,18 @@ export function useTranscription(deps: TranscriptionDeps) {
     setMidiBlob(null);
   }
 
-  function setMidi(base64: string) {
-    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-    const blob = new Blob([bytes], { type: "audio/midi" });
+  /** Point the download URL + blob at `blob`, revoking the previous object URL. */
+  function applyMidiBlob(blob: Blob) {
     if (midiUrlRef.current !== null) URL.revokeObjectURL(midiUrlRef.current);
     const url = URL.createObjectURL(blob);
     midiUrlRef.current = url;
     setMidiUrl(url);
     setMidiBlob(blob);
+  }
+
+  function setMidi(base64: string) {
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    applyMidiBlob(new Blob([bytes], { type: "audio/midi" }));
   }
 
   function onEvent(ev: StartEvent | EndEvent) {
@@ -231,5 +235,5 @@ export function useTranscription(deps: TranscriptionDeps) {
     activeRef.current = null;
   }
 
-  return { transcribe, abort };
+  return { transcribe, abort, setEditedMidi: applyMidiBlob };
 }

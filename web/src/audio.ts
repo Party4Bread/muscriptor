@@ -317,6 +317,36 @@ export class AudioEngine {
     }, opts.start);
   }
 
+  /**
+   * Replace the whole scheduled note set — used after a correction edit so
+   * playback matches the edited piano roll. Keeps the transport position and
+   * play/pause state, re-scheduling the notes that start at or after the current
+   * position (same rule as {@link seek}). The auto-stop is recomputed from the
+   * new latest note end so playback still stops cleanly after the last note.
+   */
+  setNotes(notes: NoteOpts[]) {
+    this.allNotes = notes.map((n) => ({ ...n }));
+    let maxEnd = 0;
+    for (const n of this.allNotes) if (n.end > maxEnd) maxEnd = n.end;
+    this.autoStopAt = maxEnd > 0 ? maxEnd + 0.3 : null;
+
+    const t = Tone.getTransport();
+    const pos = t.seconds;
+    const wasPlaying = t.state === "started";
+    if (wasPlaying) t.pause();
+    this.synth?.stopAll();
+    // scheduleOnce events are one-shot; rebuild the schedule from the current
+    // position so newly drawn / moved notes ahead of the playhead are heard.
+    t.cancel();
+    for (const n of this.allNotes) {
+      if (n.start >= pos) this.scheduleNoteRaw(n);
+    }
+    if (this.autoStopAt !== null && this.autoStopAt > pos) {
+      this.scheduleStopRaw(this.autoStopAt);
+    }
+    if (wasPlaying) t.start();
+  }
+
   /** Resume the AudioContext. Must be called from a user-gesture handler. */
   async unlock() {
     await Tone.start();
