@@ -498,6 +498,24 @@ export class PianoRoll {
     return this.notes.map((n) => ({ ...n }));
   }
 
+  /**
+   * Replace every note whose onset falls in [startSec, endSec) with `notes` —
+   * how an interactive re-decode splices its result back in. `endSec === null`
+   * means "to the end". Undoable, and fires onChange so audio + MIDI re-sync.
+   */
+  replaceNotesInWindow(
+    startSec: number,
+    endSec: number | null,
+    notes: RollNote[],
+  ) {
+    this.pushHistory(this.notes.map((n) => ({ ...n })));
+    const within = (t: number) => t >= startSec && (endSec === null || t < endSec);
+    this.notes = this.notes.filter((n) => !within(n.start));
+    for (const n of notes) this.notes.push(n);
+    this.selected.clear();
+    this.onChange?.();
+  }
+
   /** Latest note end across all notes — drives x-axis scroll. */
   private maxEnd(): number {
     let m = 0;

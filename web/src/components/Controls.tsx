@@ -18,6 +18,10 @@ export function Controls(props: {
   canEdit: boolean;
   editing: boolean;
   onToggleEditing: () => void;
+  /** Interactive re-decoding: offered once a transcription job exists. */
+  canRedecode: boolean;
+  redecoding: boolean;
+  onToggleRedecode: () => void;
 }) {
   const {
     audio,
@@ -31,6 +35,9 @@ export function Controls(props: {
     canEdit,
     editing,
     onToggleEditing,
+    canRedecode,
+    redecoding,
+    onToggleRedecode,
   } = props;
   // The transport's state isn't React state (and it can auto-stop at the end),
   // so poll it each frame to keep the toggle button's label in sync.
@@ -89,6 +96,22 @@ export function Controls(props: {
           }}
         >
           {editing ? "Done editing" : "Edit notes"}
+        </button>
+      )}
+      {canRedecode && (
+        <button
+          className={clsx(
+            "inline-flex items-center gap-2",
+            redecoding && "border-accent bg-accent text-white hover:border-accent hover:bg-accent",
+          )}
+          aria-pressed={redecoding}
+          title="Re-decode a chunk from a chosen token, as a different instrument"
+          onClick={(e) => {
+            e.currentTarget.blur();
+            onToggleRedecode();
+          }}
+        >
+          {redecoding ? "Close re-decode" : "Re-decode"}
         </button>
       )}
       <span

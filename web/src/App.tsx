@@ -6,7 +6,9 @@ import { useTranscription, type AppState } from "./hooks/useTranscription";
 import { Controls } from "./components/Controls";
 import { OutputBar } from "./components/OutputBar";
 import { PianoRollCanvas } from "./components/PianoRollCanvas";
+import { RedecodePanel } from "./components/RedecodePanel";
 import { InstrumentList } from "./components/InstrumentList";
+import type { TranscriptionJob } from "./hooks/useTranscription";
 import { DropOverlay } from "./components/DropOverlay";
 import { Footer } from "./components/Footer";
 import { WelcomeScreen } from "./components/WelcomeScreen";
@@ -72,6 +74,10 @@ export function App() {
   const [editing, setEditing] = useState(false);
   const [edited, setEdited] = useState(false);
   const [activeInstrument, setActiveInstrument] = useState<string | null>(null);
+  // Interactive re-decoding: the retained job (chunk tokens + audio, server-side)
+  // and whether the token-inspector panel is open.
+  const [job, setJob] = useState<TranscriptionJob | null>(null);
+  const [redecoding, setRedecoding] = useState(false);
   // Live mirrors read inside the canvas's stable event handlers.
   const editingRef = useRef(editing);
   editingRef.current = editing;
@@ -106,6 +112,7 @@ export function App() {
     setMidiUrl,
     setMidiBlob,
     setCurrentFile,
+    setJob,
     setUserScrolled,
     midiFilenameRef,
   });
@@ -116,6 +123,8 @@ export function App() {
     setEditing(false);
     setEdited(false);
     setActiveInstrument(null);
+    setRedecoding(false);
+    setJob(null);
     if (midiRegenTimer.current !== null) {
       clearTimeout(midiRegenTimer.current);
       midiRegenTimer.current = null;
@@ -458,6 +467,9 @@ export function App() {
             canEdit={appState === "done"}
             editing={editing}
             onToggleEditing={() => setEditing((v) => !v)}
+            canRedecode={appState === "done" && job !== null}
+            redecoding={redecoding}
+            onToggleRedecode={() => setRedecoding((v) => !v)}
           />
 
           <PianoRollCanvas
@@ -493,6 +505,10 @@ export function App() {
               <kbd>Z</kbd> undoes. Pick a different instrument in the list to draw
               with it.{edited && " Export reflects your edits."}
             </p>
+          )}
+
+          {redecoding && job && (
+            <RedecodePanel job={job} rollRef={rollRef} audio={audio} />
           )}
 
           {/* Below the roll: the transcription job itself — progress, export,

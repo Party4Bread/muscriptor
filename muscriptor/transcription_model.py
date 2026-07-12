@@ -84,9 +84,19 @@ def _resolve_source(weights_path: str | Path | None) -> str | Path:
         return _HF_REPO_TEMPLATE.format(size=weights_path)
     return weights_path
 
+
 _SAMPLE_RATE = 16000
 # Must match the segment duration used during training / evaluation.
 _SEGMENT_DURATION = 5.0
+
+_NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+
+def _pitch_name(pitch: int) -> str:
+    """MIDI pitch → scientific note name, e.g. 60 → ``C4``."""
+    if not 0 <= pitch <= 127:
+        return str(pitch)
+    return f"{_NOTE_NAMES[pitch % 12]}{pitch // 12 - 1}"
 
 
 @dataclass
@@ -256,6 +266,11 @@ class TranscriptionModel:
         Path("out.mid").write_bytes(model.transcribe_to_midi("audio.wav"))
     """
 
+    # Public copies of the fixed audio geometry, so callers (the interactive
+    # server) can map times ↔ chunk indices without importing module privates.
+    SAMPLE_RATE = _SAMPLE_RATE
+    SEGMENT_DURATION = _SEGMENT_DURATION
+
     def __init__(self, model: LMModel, tokenizer: MT3Tokenizer, device: torch.device):
         self._model = model
         self._tokenizer = tokenizer
@@ -311,6 +326,7 @@ class TranscriptionModel:
         batch_size: int | None = None,
         no_eos_is_ok: bool = True,
         beam_size: int = 1,
+        token_sink: dict[int, list[int]] | None = None,
     ) -> Iterator[NoteStartEvent | NoteEndEvent | ProgressEvent]:
         """Transcribe audio into a stream of note events.
 
@@ -323,6 +339,11 @@ class TranscriptionModel:
         anchors (``completed`` of ``total`` chunks): one up front with
         ``completed == 0``, then one as each chunk finishes. Consumers that
         only care about notes can ignore them.
+
+        If ``token_sink`` is given, it is populated as generation proceeds with
+        ``chunk_index -> [raw token ids]`` (EOS excluded, tie-prologue included).
+        This is what the interactive re-decode path replays as a forced prefix,
+        so the caller can retain the exact tokens the model produced.
         """
         if batch_size is None:
             batch_size = 4 if self._device.type == "cuda" else 1
@@ -385,6 +406,7 @@ class TranscriptionModel:
                 cfg_coef,
                 no_eos_is_ok,
                 beam_size,
+                token_sink,
             ),
             self._tokenizer._vocab,
             self._instrument_for_program,
@@ -415,6 +437,7 @@ class TranscriptionModel:
         cfg_coef: float,
         no_eos_is_ok: bool,
         beam_size: int = 1,
+        token_sink: dict[int, list[int]] | None = None,
     ) -> Iterator[int | ChunkBoundary | ProgressEvent]:
         """Generate tokens and yield them per chunk, as soon as they are ready.
 
@@ -462,10 +485,15 @@ class TranscriptionModel:
                     tok = row[j]
                     if tok == eos_id:
                         done[j] = True
-                    elif j == active:
-                        yield tok
                     else:
-                        buffers[j].append(tok)
+                        # Retain the exact tokens per chunk (EOS excluded) so the
+                        # interactive re-decode can force them as a prefix.
+                        if token_sink is not None:
+                            token_sink.setdefault(batch_start + j, []).append(tok)
+                        if j == active:
+                            yield tok
+                        else:
+                            buffers[j].append(tok)
                 # When the live chunk finishes, flush and stream the next one(s).
                 while active < n and done[active]:
                     active += 1
@@ -498,6 +526,158 @@ class TranscriptionModel:
             # trails the chunk's tokens, so by the time it surfaces from
             # decode_model_tokens all of that chunk's notes have been yielded.
             yield ProgressEvent(completed=batch_start + n, total=num_chunks)
+
+    # ------------------------------------------------------------------
+    # Interactive re-decoding
+    # ------------------------------------------------------------------
+    def load_wav(self, audio: str | Path | tuple[torch.Tensor, int]) -> torch.Tensor:
+        """Public wrapper: mono 16 kHz waveform ``[1, T]`` for ``audio``.
+
+        Accepts a path or an in-memory ``(tensor, sample_rate)`` tuple — the
+        same inputs as :meth:`transcribe`. Callers can cache the returned
+        waveform and hand it back to :meth:`redecode_chunk`.
+        """
+        if isinstance(audio, tuple):
+            tensor, sample_rate = audio
+            return self._load_wav(tensor, sample_rate)
+        return self._load_wav(audio, None)
+
+    def num_chunks(self, total_samples: int) -> int:
+        """How many fixed 5-second chunks ``total_samples`` splits into."""
+        segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
+        return math.ceil(total_samples / segment_samples)
+
+    def render_tokens(self, tokens: list[int], seek_time: float) -> list[dict]:
+        """Annotate a chunk's raw token ids for the token-inspector UI.
+
+        Returns one dict per token: ``index`` (position in the chunk),
+        ``id`` (vocab index), ``type``/``value`` (decoded :class:`Event`), a
+        human ``label``, and ``time`` — the absolute time in seconds the decode
+        state machine is at when this token is emitted (advanced by ``shift``
+        tokens), so the UI can line tokens up with the piano roll.
+        """
+        vocab = self._tokenizer._vocab
+        frame_rate = self._tokenizer.frame_rate
+        start_tick = round(seek_time * frame_rate)
+        tick = start_tick
+        out: list[dict] = []
+        for i, tid in enumerate(tokens):
+            event = vocab[tid]
+            if event.type == "shift" and event.value > 0:
+                tick = start_tick + event.value
+            out.append(
+                {
+                    "index": i,
+                    "id": tid,
+                    "type": event.type,
+                    "value": event.value,
+                    "label": self._token_label(event),
+                    "time": tick / frame_rate,
+                }
+            )
+        return out
+
+    def _token_label(self, event) -> str:
+        """Short human label for one decoded :class:`Event`."""
+        etype, value = event.type, event.value
+        if etype == "shift":
+            return f"shift +{value}"
+        if etype == "program":
+            return f"program {value} · {self._instrument_for_program(value)}"
+        if etype == "pitch":
+            return f"pitch {value} · {_pitch_name(value)}"
+        if etype == "velocity":
+            return "note-on" if value else "note-off"
+        if etype == "drum":
+            return f"drum {value} · {_pitch_name(value)}"
+        if etype == "tie":
+            return "tie"
+        return etype
+
+    @torch.no_grad()
+    def redecode_chunk(
+        self,
+        wav: torch.Tensor,
+        chunk_index: int,
+        prompt_tokens: list[int],
+        instruments: list[str] | None = None,
+        use_sampling: bool = False,
+        temperature: float = 1.0,
+        cfg_coef: float = 1.0,
+        max_gen_len: int = 2000,
+    ) -> tuple[list[int], list[NoteStartEvent | NoteEndEvent]]:
+        """Re-decode a single 5-second chunk from a forced token prefix.
+
+        ``prompt_tokens`` (a prefix of the chunk's original token list) is kept
+        verbatim; generation continues from there under ``instruments`` as the
+        new conditioning, so the tail of the chunk is re-rolled as the chosen
+        instrument. Returns the full new token list (prefix + regenerated,
+        EOS excluded) and the decoded note events for the chunk — every note's
+        onset lands inside this chunk's time window, so the caller can splice
+        them in by replacing that window.
+        """
+        segment_samples = int(_SEGMENT_DURATION * _SAMPLE_RATE)
+        total_chunks = self.num_chunks(wav.shape[-1])
+        if not 0 <= chunk_index < total_chunks:
+            raise ValueError(
+                f"chunk_index {chunk_index} out of range [0, {total_chunks})"
+            )
+        seek_time = chunk_index * _SEGMENT_DURATION
+        next_seek_time = (
+            (chunk_index + 1) * _SEGMENT_DURATION
+            if chunk_index + 1 < total_chunks
+            else None
+        )
+
+        start = chunk_index * segment_samples
+        chunk = wav[:, start : start + segment_samples].to(self._device)
+        if chunk.shape[-1] < segment_samples:
+            chunk = F.pad(chunk, (0, segment_samples - chunk.shape[-1]))
+
+        instrument_group = (
+            instrument_group_from_names(instruments) if instruments else None
+        )
+        conditions = self._build_conditions(chunk, instrument_group)
+
+        prompt = None
+        if prompt_tokens:
+            prompt = torch.tensor(
+                [prompt_tokens], dtype=torch.long, device=self._device
+            )
+
+        eos_id = self._tokenizer.eos_id
+        tokens: list[int] = []
+        for step in self._model.generate(
+            prompt=prompt,
+            conditions=conditions,
+            max_gen_len=max_gen_len,
+            use_sampling=use_sampling,
+            temp=temperature,
+            top_k=0,
+            top_p=0.0,
+            cfg_coef=cfg_coef,
+            early_stop_on_token=eos_id,
+            beam_size=1,
+        ):
+            tok = int(step[0].item())
+            if tok == eos_id:
+                break
+            tokens.append(tok)
+
+        events = list(
+            decode_model_tokens(
+                iter([ChunkBoundary(seek_time, next_seek_time), *tokens]),
+                self._tokenizer._vocab,
+                self._instrument_for_program,
+                frame_rate=self._tokenizer.frame_rate,
+            )
+        )
+        # decode_model_tokens only ever yields note events here (no ProgressEvent
+        # in the input), but keep the type narrow for callers.
+        note_events = [
+            e for e in events if isinstance(e, (NoteStartEvent, NoteEndEvent))
+        ]
+        return tokens, note_events
 
     # ------------------------------------------------------------------
     def transcribe_to_midi(
