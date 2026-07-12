@@ -48,8 +48,13 @@ function InstrumentRow(props: {
   onToggleSolo: () => void;
   /** Hovering the row spotlights this instrument's notes on the piano roll. */
   onHover: (name: string | null) => void;
+  /** In edit mode the row's name area becomes a "paint with this" selector. */
+  editing: boolean;
+  active: boolean;
+  onActivate: () => void;
 }) {
-  const { name, muted, soloed, onToggleMute, onToggleSolo, onHover } = props;
+  const { name, muted, soloed, onToggleMute, onToggleSolo, onHover, editing, active, onActivate } =
+    props;
   return (
     <li
       className="group flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-muted transition-colors duration-150 ease-fluid hover:bg-white/[0.04] hover:text-content [animation:rise_0.4s_var(--ease-fluid)_both]"
@@ -58,9 +63,15 @@ function InstrumentRow(props: {
     >
       <div
         className={clsx(
-          "flex min-w-0 flex-1 items-center gap-2.5 transition-opacity duration-150 ease-fluid",
+          "flex min-w-0 flex-1 items-center gap-2.5 rounded-md transition-opacity duration-150 ease-fluid",
           muted && "opacity-10",
+          editing && "cursor-pointer",
+          editing && active && "ring-1 ring-accent",
         )}
+        role={editing ? "button" : undefined}
+        aria-pressed={editing ? active : undefined}
+        title={editing ? `Draw new notes as ${label(name)}` : undefined}
+        onClick={editing ? onActivate : undefined}
       >
         <span
           className="size-3 shrink-0 rounded-sm shadow-[0_0_10px_-1px_currentColor]"
@@ -69,6 +80,11 @@ function InstrumentRow(props: {
         <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap">
           {label(name)}
         </span>
+        {editing && active && (
+          <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-accent">
+            drawing
+          </span>
+        )}
       </div>
       <div className="flex items-center gap-0.5">
         <button
@@ -109,8 +125,12 @@ export function InstrumentList(props: {
   given: Set<string>;
   audio: AudioEngine;
   rollRef: RefObject<PianoRoll | null>;
+  /** When editing, rows can be picked as the instrument new notes are drawn with. */
+  editing: boolean;
+  activeInstrument: string | null;
+  onSetActive: (name: string) => void;
 }) {
-  const { instruments, given, audio, rollRef } = props;
+  const { instruments, given, audio, rollRef, editing, activeInstrument, onSetActive } = props;
   const [muted, setMuted] = useState<Set<string>>(() => new Set());
   const [soloed, setSoloed] = useState<string | null>(null);
 
@@ -151,6 +171,9 @@ export function InstrumentList(props: {
       onToggleMute={() => toggleMute(name)}
       onToggleSolo={() => toggleSolo(name)}
       onHover={(n) => rollRef.current?.setHighlightedInstrument(n)}
+      editing={editing}
+      active={activeInstrument === name}
+      onActivate={() => onSetActive(name)}
     />
   );
 

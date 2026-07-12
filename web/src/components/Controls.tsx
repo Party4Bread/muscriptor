@@ -14,9 +14,24 @@ export function Controls(props: {
   /** Whether the roll auto-follows the playhead (toggled off by manual scrolling). */
   following: boolean;
   onToggleFollow: () => void;
+  /** Correction editing: only offered once a transcription has finished. */
+  canEdit: boolean;
+  editing: boolean;
+  onToggleEditing: () => void;
 }) {
-  const { audio, clockRef, mix, onMixChange, stereo, onStereoChange, following, onToggleFollow } =
-    props;
+  const {
+    audio,
+    clockRef,
+    mix,
+    onMixChange,
+    stereo,
+    onStereoChange,
+    following,
+    onToggleFollow,
+    canEdit,
+    editing,
+    onToggleEditing,
+  } = props;
   // The transport's state isn't React state (and it can auto-stop at the end),
   // so poll it each frame to keep the toggle button's label in sync.
   const [playing, setPlaying] = useState(false);
@@ -56,6 +71,26 @@ export function Controls(props: {
       >
         Follow playhead
       </button>
+      {canEdit && (
+        <button
+          className={clsx(
+            "inline-flex items-center gap-2",
+            editing && "border-accent bg-accent text-white hover:border-accent hover:bg-accent",
+          )}
+          aria-pressed={editing}
+          title={
+            editing
+              ? "Done editing — back to playback controls"
+              : "Correct the transcription: drag to move notes, drag an edge to resize, drag empty space (or double-click) to add, Delete to remove"
+          }
+          onClick={(e) => {
+            e.currentTarget.blur();
+            onToggleEditing();
+          }}
+        >
+          {editing ? "Done editing" : "Edit notes"}
+        </button>
+      )}
       <span
         className="rounded-md border border-line bg-bg px-2.5 py-1 font-mono text-sm tabular-nums text-muted"
         ref={clockRef}

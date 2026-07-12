@@ -1,19 +1,47 @@
 import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 import type { AudioEngine } from "../audio";
-import { PianoRoll, KEY_WIDTH } from "../pianoroll";
+import { PianoRoll, KEY_WIDTH, MIN_NOTE_DURATION_SEC, type RollNote } from "../pianoroll";
+
+/** Pixels the cursor must travel before a press counts as a drag (vs. a click). */
+const DRAG_THRESHOLD_PX = 3;
+
+/** Default length (seconds) of a note created by a double-click. */
+const NEW_NOTE_SEC = 0.25;
 
 export function PianoRollCanvas(props: {
   rollRef: RefObject<PianoRoll | null>;
   audio: AudioEngine;
   setUserScrolled: Dispatch<SetStateAction<boolean>>;
+  /** Whether the roll is in correction-edit mode; read live inside handlers. */
+  editingRef: RefObject<boolean>;
+  /** Instrument new notes are drawn with; read live inside handlers. */
+  activeInstrumentRef: RefObject<string | null>;
+  /** Called when a note is selected so the app can adopt its instrument. */
+  onAdoptInstrument: (name: string) => void;
+  /** Fired after any committed edit so the app can re-sync audio + MIDI export. */
+  onEdit: () => void;
 }) {
-  const { rollRef, audio, setUserScrolled } = props;
+  const {
+    rollRef,
+    audio,
+    setUserScrolled,
+    editingRef,
+    activeInstrumentRef,
+    onAdoptInstrument,
+    onEdit,
+  } = props;
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  // Read the latest callbacks inside the (stable) effect without re-subscribing.
+  const onAdoptRef = useRef(onAdoptInstrument);
+  onAdoptRef.current = onAdoptInstrument;
+  const onEditRef = useRef(onEdit);
+  onEditRef.current = onEdit;
 
   useEffect(() => {
     const canvas = canvasRef.current!;
     const roll = new PianoRoll(canvas);
     rollRef.current = roll;
+    roll.onChange = () => onEditRef.current();
 
     // Wheel bindings follow the DAW convention (Ableton / FL / Reaper):
     //   ctrl/cmd + scroll → zoom the time axis (also what a macOS trackpad
@@ -47,12 +75,177 @@ export function PianoRollCanvas(props: {
       setUserScrolled(true);
     };
 
+    // Correction editing: a press inside the note area, in edit mode, selects /
+    // moves / resizes a note, or draws a new one on empty space. State for the
+    // in-progress gesture. `mode` is set on the first move (or immediately for a
+    // resize / move of an existing note); a press that never moves far enough is
+    // a plain click (select, or deselect on empty space).
+    type EditGesture = {
+      mode: "move" | "resize" | "draw";
+      downX: number;
+      downY: number;
+      moved: boolean;
+      // move: original geometry of every dragged note, to offset from / restore.
+      originals?: Map<RollNote, { start: number; end: number; pitch: number }>;
+      // resize: the note being stretched + its original end (to restore on a no-op).
+      target?: RollNote;
+      targetEnd?: number;
+      // draw: the instrument to paint with; the note is inserted lazily on drag.
+      instrument?: string;
+    };
+    let edit: EditGesture | null = null;
+
+    const startEdit = (e: MouseEvent, x: number, y: number) => {
+      const hit = roll.hitNote(x, y);
+      if (hit) {
+        // Shift-click toggles the note in/out of a multi-selection (no drag).
+        if (e.shiftKey) {
+          roll.select(hit.note, true);
+          if (roll.isSelected(hit.note)) onAdoptRef.current(hit.note.instrument);
+          edit = null;
+          return;
+        }
+        roll.select(hit.note, false);
+        onAdoptRef.current(hit.note.instrument);
+        roll.beginEdit();
+        if (hit.edge) {
+          edit = { mode: "resize", downX: x, downY: y, moved: false, target: hit.note, targetEnd: hit.note.end };
+        } else {
+          const originals = new Map<RollNote, { start: number; end: number; pitch: number }>();
+          for (const n of roll.getSelected()) {
+            originals.set(n, { start: n.start, end: n.end, pitch: n.pitch });
+          }
+          edit = { mode: "move", downX: x, downY: y, moved: false, originals };
+        }
+        return;
+      }
+      // Empty space: deselect now; a drag (below) turns into a fresh note, drawn
+      // with the active instrument. A plain click just clears the selection.
+      roll.select(null);
+      const inst = activeInstrumentRef.current;
+      edit = inst ? { mode: "draw", downX: x, downY: y, moved: false, instrument: inst } : null;
+    };
+
+    const moveEdit = (x: number, y: number) => {
+      if (!edit) return;
+      const far =
+        Math.abs(x - edit.downX) > DRAG_THRESHOLD_PX ||
+        Math.abs(y - edit.downY) > DRAG_THRESHOLD_PX;
+      const dSec = roll.xToSeconds(x) - roll.xToSeconds(edit.downX);
+      if (edit.mode === "move" && edit.originals) {
+        const dPitch = roll.yToPitch(y) - roll.yToPitch(edit.downY);
+        if (far) edit.moved = true;
+        for (const [n, o] of edit.originals) {
+          const start = Math.max(0, o.start + dSec);
+          n.start = start;
+          n.end = start + (o.end - o.start);
+          n.pitch = roll.clampPitch(o.pitch + dPitch);
+          n.stackOffset = 0;
+        }
+      } else if (edit.mode === "resize" && edit.target) {
+        const n = edit.target;
+        n.end = Math.max(n.start + MIN_NOTE_DURATION_SEC, roll.xToSeconds(x));
+        if (far) edit.moved = true;
+      } else if (edit.mode === "draw" && edit.instrument) {
+        if (!far && !edit.target) return; // wait for a real drag before inserting
+        if (!edit.target) {
+          // First real movement: capture history, then insert the new note.
+          roll.beginEdit();
+          const start = Math.max(0, roll.xToSeconds(edit.downX));
+          const note: RollNote = {
+            pitch: roll.clampPitch(roll.yToPitch(edit.downY)),
+            start,
+            end: start + MIN_NOTE_DURATION_SEC,
+            instrument: edit.instrument,
+            stackOffset: 0,
+          };
+          roll.insertNote(note);
+          roll.select(note, false);
+          edit.target = note;
+        }
+        const n = edit.target;
+        n.end = Math.max(n.start + MIN_NOTE_DURATION_SEC, roll.xToSeconds(x));
+        edit.moved = true;
+      }
+    };
+
+    const endEdit = () => {
+      if (!edit) return;
+      if (edit.mode === "move" && !edit.moved && edit.originals) {
+        // A click that didn't drag: undo the sub-threshold nudge so nothing changes.
+        for (const [n, o] of edit.originals) {
+          n.start = o.start;
+          n.end = o.end;
+          n.pitch = o.pitch;
+        }
+        roll.commitEdit(false);
+      } else if (edit.mode === "resize" && !edit.moved && edit.target && edit.targetEnd !== undefined) {
+        edit.target.end = edit.targetEnd;
+        roll.commitEdit(false);
+      } else if (edit.mode === "draw" && !edit.target) {
+        // Pressed on empty space but never dragged — just a deselect, no note.
+        roll.commitEdit(false);
+      } else {
+        roll.commitEdit(edit.moved);
+      }
+      edit = null;
+    };
+
+    // Double-click on empty space in edit mode drops a short note with the
+    // active instrument — a quick way to add one without dragging.
+    const onDblClick = (e: MouseEvent) => {
+      if (!editingRef.current) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (x < KEY_WIDTH) return;
+      if (roll.hitNote(x, y)) return;
+      const inst = activeInstrumentRef.current;
+      if (!inst) return;
+      e.preventDefault();
+      roll.beginEdit();
+      const start = Math.max(0, roll.xToSeconds(x));
+      const note: RollNote = {
+        pitch: roll.clampPitch(roll.yToPitch(y)),
+        start,
+        end: start + NEW_NOTE_SEC,
+        instrument: inst,
+        stackOffset: 0,
+      };
+      roll.insertNote(note);
+      roll.select(note, false);
+      roll.commitEdit(true);
+    };
+
+    // Delete / undo / redo, active only in edit mode and never while a form
+    // control is focused (so the export menu etc. keep their native keys).
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!editingRef.current) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "BUTTON" || tag === "SELECT" || tag === "TEXTAREA") return;
+      const mod = e.metaKey || e.ctrlKey;
+      if ((e.key === "Delete" || e.key === "Backspace") && roll.selectionSize > 0) {
+        e.preventDefault();
+        roll.deleteSelected();
+      } else if (mod && (e.key === "z" || e.key === "Z")) {
+        e.preventDefault();
+        if (e.shiftKey) roll.redo();
+        else roll.undo();
+      } else if (mod && (e.key === "y" || e.key === "Y")) {
+        e.preventDefault();
+        roll.redo();
+      } else if (e.key === "Escape") {
+        roll.clearSelection();
+      }
+    };
+
     // Scrubbing: press-and-drag in the note area moves the playhead live under
     // the cursor (with follow mode on, the view scrolls along). Playback pauses
     // for the duration of the drag and resumes from the release point. The
     // move/up handlers live on the window so the scrub survives the pointer
     // leaving the canvas — dragging out past the left edge clamps to the start.
     // A plain click is just a zero-length scrub, so click-to-seek still works.
+    // (In edit mode the note area is captured by the editing gesture instead.)
     let scrub: { wasPlaying: boolean } | null = null;
     const scrubTo = (clientX: number) => {
       const rect = canvas.getBoundingClientRect();
@@ -74,21 +267,31 @@ export function PianoRollCanvas(props: {
     const onMouseDown = (e: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (editingRef.current && x >= KEY_WIDTH) {
+        startEdit(e, x, y);
+        e.preventDefault();
+        return;
+      }
       if (x >= KEY_WIDTH) {
         scrub = { wasPlaying: audio.state === "started" };
         if (scrub.wasPlaying) audio.pause();
         scrubTo(e.clientX);
       } else {
-        keyDrag = { x, y: e.clientY - rect.top };
+        keyDrag = { x, y };
       }
       e.preventDefault();
     };
     const onMouseMove = (e: MouseEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      if (edit) {
+        moveEdit(e.clientX - rect.left, e.clientY - rect.top);
+        return;
+      }
       if (scrub) {
         scrubTo(e.clientX);
         return;
       }
-      const rect = canvas.getBoundingClientRect();
       if (keyDrag) {
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
@@ -100,11 +303,28 @@ export function PianoRollCanvas(props: {
         setUserScrolled(true);
         return;
       }
-      // Hint the gesture with a resize cursor while hovering the key strip.
-      canvas.style.cursor =
-        e.clientX - rect.left < KEY_WIDTH ? "ew-resize" : "default";
+      // Cursor feedback. In edit mode: resize handle near a note's right edge,
+      // move over a note body, crosshair over empty space (draw). Otherwise the
+      // key-strip resize hint.
+      const x = e.clientX - rect.left;
+      if (editingRef.current && x >= KEY_WIDTH) {
+        const hit = roll.hitNote(x, e.clientY - rect.top);
+        canvas.style.cursor = hit
+          ? hit.edge
+            ? "ew-resize"
+            : "move"
+          : activeInstrumentRef.current
+            ? "crosshair"
+            : "default";
+        return;
+      }
+      canvas.style.cursor = x < KEY_WIDTH ? "ew-resize" : "default";
     };
     const onMouseUp = () => {
+      if (edit) {
+        endEdit();
+        return;
+      }
       if (scrub) {
         // One real seek to rebuild the (one-shot) note schedule from the
         // release point, then resume if the drag interrupted playback.
@@ -167,18 +387,22 @@ export function PianoRollCanvas(props: {
     canvas.addEventListener("touchmove", onTouchMove, { passive: false });
     canvas.addEventListener("touchend", onTouchEnd, { passive: false });
     canvas.addEventListener("mousedown", onMouseDown);
+    canvas.addEventListener("dblclick", onDblClick);
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       canvas.removeEventListener("wheel", onWheel);
       canvas.removeEventListener("touchstart", onTouchStart);
       canvas.removeEventListener("touchmove", onTouchMove);
       canvas.removeEventListener("touchend", onTouchEnd);
       canvas.removeEventListener("mousedown", onMouseDown);
+      canvas.removeEventListener("dblclick", onDblClick);
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("keydown", onKeyDown);
     };
-  }, [audio, rollRef, setUserScrolled]);
+  }, [audio, rollRef, setUserScrolled, editingRef, activeInstrumentRef]);
 
   return (
     <section className="relative col-start-1 overflow-hidden rounded-card border border-line bg-[linear-gradient(180deg,rgba(255,255,255,0.02),transparent_60px),#0a0b0e] p-0 shadow-[0_1px_0_rgba(255,255,255,0.04)_inset,0_18px_40px_-28px_rgba(0,0,0,0.9)] animate-rise [animation-delay:0.12s]">

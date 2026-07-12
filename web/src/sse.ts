@@ -11,6 +11,46 @@ export class TranscribeError extends Error {
   }
 }
 
+/** One corrected note in an /export-midi request. */
+export interface ExportNote {
+  pitch: number;
+  start: number;
+  end: number;
+  instrument: string;
+}
+
+/**
+ * Rebuild the MIDI file from an edited note set. The server runs the same
+ * assembly + cleanup the live transcription uses, so a corrected export is
+ * byte-consistent with a fresh transcription of the same notes. Returns the
+ * `.mid` file as a Blob; throws on a non-OK response.
+ */
+export async function exportMidi(
+  notes: ExportNote[],
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const resp = await fetch("/export-midi", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ notes }),
+    signal,
+  });
+  if (!resp.ok) {
+    let detail: string | undefined;
+    try {
+      const body = await resp.json();
+      if (body && typeof body.detail === "string") detail = body.detail;
+    } catch {
+      // Non-JSON body — leave detail unset.
+    }
+    throw new TranscribeError(`server returned ${resp.status}`, {
+      userMessage: detail,
+      status: resp.status,
+    });
+  }
+  return resp.blob();
+}
+
 /** Stream SSE `data:` JSON payloads from a POST upload of `file`. */
 export async function* streamTranscribe(
   url: string,

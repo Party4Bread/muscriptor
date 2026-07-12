@@ -12,7 +12,12 @@ from unittest.mock import create_autospec
 from fastapi.testclient import TestClient
 
 from muscriptor.events import NoteEndEvent, NoteStartEvent, ProgressEvent
-from muscriptor.server import create_app, event_to_dict
+from muscriptor.server import (
+    ExportNote,
+    create_app,
+    event_to_dict,
+    export_notes_to_events,
+)
 from muscriptor.transcription_model import TranscriptionModel
 
 
@@ -216,5 +221,81 @@ def test_transcribe_rejects_undecodable_file():
     resp = client.post(
         "/transcribe",
         files={"file": ("mystery.mp3", b"\x00\x01 not audio \x02\x03", "audio/mpeg")},
+    )
+    assert resp.status_code == 400
+
+
+def test_export_notes_to_events_pairs_start_and_end():
+    notes = [
+        ExportNote(pitch=60, start=0.0, end=0.5, instrument="acoustic_piano"),
+        ExportNote(pitch=64, start=0.25, end=1.0, instrument="drums"),
+    ]
+    events = export_notes_to_events(notes)
+    # Each note becomes a start immediately followed by its matching end, with a
+    # fresh, unique index per note.
+    assert [type(e).__name__ for e in events] == [
+        "NoteStartEvent",
+        "NoteEndEvent",
+        "NoteStartEvent",
+        "NoteEndEvent",
+    ]
+    s0, e0, s1, e1 = events
+    assert (s0.pitch, s0.start_time, s0.index, s0.instrument) == (
+        60,
+        0.0,
+        0,
+        "acoustic_piano",
+    )
+    assert e0.end_time == 0.5 and e0.start_event_index == 0
+    assert (s1.pitch, s1.index, s1.instrument) == (64, 1, "drums")
+    assert e1.end_time == 1.0 and e1.start_event_index == 1
+
+
+def test_export_midi_returns_assembled_bytes():
+    model = make_model()
+    client = TestClient(create_app(model))
+    resp = client.post(
+        "/export-midi",
+        json={
+            "notes": [
+                {"pitch": 60, "start": 0.0, "end": 0.5, "instrument": "acoustic_piano"},
+                {"pitch": 64, "start": 0.5, "end": 1.0, "instrument": "drums"},
+            ]
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "audio/midi"
+    assert resp.content == FAKE_MIDI
+    # The edited notes were assembled through the shared MIDI path.
+    (built,) = model.events_to_midi_bytes.call_args.args
+    built = list(built)
+    assert len(built) == 4  # two notes → start+end each
+
+
+def test_export_midi_empty_notes():
+    model = make_model()
+    client = TestClient(create_app(model))
+    resp = client.post("/export-midi", json={"notes": []})
+    assert resp.status_code == 200
+    assert resp.content == FAKE_MIDI
+
+
+def test_export_midi_rejects_bad_payload():
+    client = TestClient(create_app(make_model()), raise_server_exceptions=False)
+    # Missing the required `notes` field entirely.
+    assert client.post("/export-midi", json={}).status_code == 422
+    # A note missing a required field.
+    resp = client.post("/export-midi", json={"notes": [{"pitch": 60}]})
+    assert resp.status_code == 422
+
+
+def test_export_midi_unknown_instrument_is_400():
+    """A note naming an instrument with no GM program → 400, not 500."""
+    model = make_model()
+    model.events_to_midi_bytes.side_effect = ValueError("Unknown instrument name")
+    client = TestClient(create_app(model), raise_server_exceptions=False)
+    resp = client.post(
+        "/export-midi",
+        json={"notes": [{"pitch": 60, "start": 0.0, "end": 0.5, "instrument": "nope"}]},
     )
     assert resp.status_code == 400
