@@ -415,8 +415,8 @@ class TranscriptionModel:
                 cfg_coef,
                 no_eos_is_ok,
                 beam_size,
-                forbidden_tokens,
                 token_sink,
+                forbidden_tokens,
             ),
             self._tokenizer._vocab,
             self._instrument_for_program,
@@ -447,8 +447,8 @@ class TranscriptionModel:
         cfg_coef: float,
         no_eos_is_ok: bool,
         beam_size: int = 1,
-        forbidden_tokens: torch.Tensor | None = None,
         token_sink: dict[int, list[int]] | None = None,
+        forbidden_tokens: torch.Tensor | None = None,
     ) -> Iterator[int | ChunkBoundary | ProgressEvent]:
         """Generate tokens and yield them per chunk, as soon as they are ready.
 
@@ -679,11 +679,10 @@ class TranscriptionModel:
         order: list[int],
         total_chunks: int,
     ) -> list[NoteStartEvent | NoteEndEvent]:
-        """Decode the given chunks, in ``order``, as one continuous stream so
-        notes sustained across chunk boundaries reconstruct correctly (the tie
-        prologue of chunk N+1 is threaded against chunk N's still-open notes).
-        ``total_chunks`` is the piece's chunk count, used for each chunk's real
-        next-seek (so only the true final chunk gets the min-duration fallback).
+        """Decode the given chunks, in ``order``, as one continuous stream so notes sustained across chunk boundaries
+        reconstruct correctly (the tie prologue of chunk N+1 is threaded against chunk N's still-open notes).
+        ``total_chunks`` is the piece's chunk count, used for each chunk's real next-seek (so only the true
+        final chunk gets the min-duration fallback).
         """
         stream: list = []
         for c in order:
@@ -806,8 +805,7 @@ class TranscriptionModel:
         temperature: float = 1.0,
         cfg_coef: float = 1.0,
     ) -> tuple[dict[int, list[int]], list[NoteStartEvent | NoteEndEvent], int]:
-        """Re-decode from ``start_chunk``, cascading only as far as the change
-        actually propagates.
+        """Re-decode from ``start_chunk``, cascading only as far as the change actually propagates.
 
         ``start_chunk`` is regenerated from ``prompt_tokens`` under
         ``instruments``. If that changes the set of notes sustained across its
