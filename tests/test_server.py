@@ -402,6 +402,58 @@ def test_redecode_run_ok(tmp_path):
     assert args[3] == ["clean_electric_guitar"]
 
 
+def test_redecode_run_uses_edited_notes_as_prefix(tmp_path):
+    """With `prefix_notes`, the server encodes the edited notes (up to
+    `cut_time`) into the forced prefix instead of slicing original tokens."""
+    start = NoteStartEvent(pitch=60, start_time=0.1, index=0, instrument="voice")
+    end = NoteEndEvent(end_time=0.4, start_event=start)
+    model = make_model(num_chunks=2)
+    model.notes_to_prefix_tokens.return_value = [7, 8, 9]
+    model.redecode.return_value = ({0: [7, 8, 9]}, [start, end], 0)
+    model.render_tokens.return_value = [{"index": 0, "label": "x"}]
+    client = TestClient(create_app(model))
+    job_id = _mint_job(client, tmp_path, num_chunks=2)
+
+    notes = [{"pitch": 60, "start": 0.2, "end": 0.9, "instrument": "voice"}]
+    resp = client.post(
+        f"/redecode/{job_id}/chunk/0",
+        json={
+            "cut": 5,  # ignored when prefix_notes is present
+            "instruments": ["voice"],
+            "prefix_notes": notes,
+            "cut_time": 1.5,
+        },
+    )
+    assert resp.status_code == 200
+    # The edited notes + chunk geometry + cut_time reach the encoder.
+    enc_args = model.notes_to_prefix_tokens.call_args.args
+    assert [n.pitch for n in enc_args[0]] == [60]
+    assert enc_args[1] == 0  # chunk index
+    assert enc_args[2] == 2  # total chunks
+    assert enc_args[3] == 1.5  # cut_time
+    # The encoded tokens — not an original-token slice — become the prefix.
+    assert model.redecode.call_args.args[2] == [7, 8, 9]
+
+
+def test_redecode_run_prefix_notes_unknown_instrument_is_400(tmp_path):
+    """An edited note naming an instrument with no program → 400, not 500."""
+    model = make_model(num_chunks=1)
+    model.notes_to_prefix_tokens.side_effect = ValueError("Unknown instrument name")
+    client = TestClient(create_app(model), raise_server_exceptions=False)
+    job_id = _mint_job(client, tmp_path, num_chunks=1)
+    resp = client.post(
+        f"/redecode/{job_id}/chunk/0",
+        json={
+            "instruments": [],
+            "prefix_notes": [
+                {"pitch": 60, "start": 0.1, "end": 0.2, "instrument": "voice"}
+            ],
+            "cut_time": 2.0,
+        },
+    )
+    assert resp.status_code == 400
+
+
 def test_redecode_run_cascades_to_following_chunks(tmp_path):
     """When the change affects the next chunk, redecode() reports the wider
     window and every re-decoded chunk's tokens are persisted."""

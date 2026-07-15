@@ -110,13 +110,20 @@ export async function fetchChunkTokens(
 }
 
 /**
- * Re-decode a chunk: keep `cut` prefix tokens, regenerate the rest under
- * `instruments` (empty = unconditioned). Returns the new tokens + note events.
+ * Re-decode a chunk, regenerating the tail under `instruments` (empty =
+ * unconditioned). The forced prefix is either the edited notes kept up to
+ * `cut_time` (`prefix_notes`, what the UI sends so edits are honored) or, as a
+ * fallback, the first `cut` original tokens. Returns the new tokens + notes.
  */
 export async function redecodeChunk(
   jobId: string,
   index: number,
-  body: { cut: number; instruments: string[] },
+  body: {
+    cut: number;
+    instruments: string[];
+    prefix_notes?: ExportNote[];
+    cut_time?: number;
+  },
   signal?: AbortSignal,
 ): Promise<RedecodeResult> {
   return jsonOrThrow(

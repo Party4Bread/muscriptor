@@ -87,11 +87,24 @@ class ExportRequest(BaseModel):
 
 
 class RedecodeRequest(BaseModel):
-    """Body of a re-decode request: keep ``cut`` prefix tokens, regenerate the
-    rest of the chunk under ``instruments`` (empty = unconditioned)."""
+    """Body of a re-decode request.
+
+    Two ways to specify the forced prefix, regenerated under ``instruments``
+    (empty = unconditioned):
+
+    - ``prefix_notes`` + ``cut_time``: keep the *edited* piano-roll notes up to
+      ``cut_time`` seconds, encoded into a token prefix. This is what the web UI
+      sends, so a re-decode continues from what's on screen (honoring edits)
+      rather than from the model's original tokens.
+    - ``cut`` only (``prefix_notes`` omitted): keep the first ``cut`` of the
+      chunk's *original* retained tokens. The token-level fallback, kept for
+      callers that don't track notes.
+    """
 
     cut: int = 0
     instruments: list[str] = []
+    prefix_notes: list[ExportNote] | None = None
+    cut_time: float | None = None
 
 
 def export_notes_to_events(
@@ -455,9 +468,21 @@ def create_app(model: TranscriptionModel, web_dir: str | Path | None = None) -> 
                 status_code=400,
                 detail=f"unknown instrument name(s): {', '.join(unknown)}",
             )
-        original = job["tokens"].get(index, [])
-        cut = max(0, min(req.cut, len(original)))
-        prompt = original[:cut]
+        if req.prefix_notes is not None:
+            # Force the user's edited notes (up to cut_time) as the prefix, so a
+            # re-decode continues from the piano roll rather than the model's
+            # original — now possibly stale — tokens.
+            try:
+                prompt = model.notes_to_prefix_tokens(
+                    req.prefix_notes, index, job["num_chunks"], req.cut_time
+                )
+            except ValueError as e:
+                # e.g. an unknown instrument name that maps to no GM program.
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        else:
+            original = job["tokens"].get(index, [])
+            cut = max(0, min(req.cut, len(original)))
+            prompt = original[:cut]
 
         def run():
             # Share the single-model lock with /transcribe so a re-decode and a

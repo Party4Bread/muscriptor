@@ -38,9 +38,12 @@ from muscriptor.tokenizer.mt3 import (
     MT3Tokenizer,
     instrument_group_from_names,
 )
+from muscriptor.tokenizer.encode import encode_note_events
 from muscriptor.tokenizer.notes import (
     DRUM_PROGRAM,
     Note,
+    NoteEvent,
+    TieNoteEvent,
     trim_overlapping_notes,
     validate_notes,
 )
@@ -781,6 +784,98 @@ class TranscriptionModel:
                     open_set.discard(key)
             # drums are instantaneous — they never sustain across a boundary.
         return open_set
+
+    def notes_to_prefix_tokens(
+        self,
+        notes,
+        chunk_index: int,
+        total_chunks: int,
+        cut_time: float | None,
+    ) -> list[int]:
+        """Encode edited piano-roll notes into a forced token prefix for a chunk.
+
+        Builds chunk ``chunk_index``'s token stream from ``notes`` (the current,
+        possibly edited roll — each item exposing ``pitch``/``start``/``end``/
+        ``instrument``) up to ``cut_time`` seconds, so an interactive re-decode
+        continues from what the user actually has on screen rather than from the
+        model's original, now-stale tokens.
+
+        Notes sustained into the chunk (onset before its seek, still sounding at
+        it) form the tie prologue; onsets in ``[seek, cut_time)`` become
+        note-ons, and their offsets become note-offs only when they too fall
+        before ``cut_time`` — a note still sounding at the cut is left open for
+        the regenerated tail to release. Returns an empty prefix when
+        ``cut_time`` is at or before the chunk start (nothing kept, so the model
+        regenerates the whole chunk).
+        """
+        seek, _ = self._chunk_window(chunk_index, total_chunks)
+        if cut_time is None or cut_time <= seek:
+            return []
+        note_events: list[NoteEvent] = []
+        tie_note_events: list[TieNoteEvent] = []
+        for n in notes:
+            is_drum = n.instrument == "drums"
+            program = (
+                DRUM_PROGRAM if is_drum else self._program_for_instrument(n.instrument)
+            )
+            onset = float(n.start)
+            offset = float(n.end)
+            if is_drum:
+                # Drums are instantaneous — a hit counts only if it lands before
+                # the cut (there is no offset to carry).
+                if seek <= onset < cut_time:
+                    note_events.append(
+                        NoteEvent(
+                            is_drum=True,
+                            program=DRUM_PROGRAM,
+                            time=onset,
+                            velocity=1,
+                            pitch=n.pitch,
+                        )
+                    )
+                continue
+            if onset < seek < offset:
+                # Sustained in from an earlier chunk → tie prologue. Emit its
+                # release only if it happens before the cut; otherwise leave it
+                # open for the regenerated tail.
+                tie_note_events.append(TieNoteEvent(program=program, pitch=n.pitch))
+                if offset < cut_time:
+                    note_events.append(
+                        NoteEvent(
+                            is_drum=False,
+                            program=program,
+                            time=offset,
+                            velocity=0,
+                            pitch=n.pitch,
+                        )
+                    )
+            elif seek <= onset < cut_time:
+                note_events.append(
+                    NoteEvent(
+                        is_drum=False,
+                        program=program,
+                        time=onset,
+                        velocity=1,
+                        pitch=n.pitch,
+                    )
+                )
+                if offset < cut_time:
+                    note_events.append(
+                        NoteEvent(
+                            is_drum=False,
+                            program=program,
+                            time=offset,
+                            velocity=0,
+                            pitch=n.pitch,
+                        )
+                    )
+        return encode_note_events(
+            note_events,
+            self._tokenizer.max_shift_steps,
+            tie_note_events=tie_note_events,
+            start_time=seek,
+            frame_rate=self._tokenizer.frame_rate,
+        )
 
     @torch.no_grad()
     def redecode(

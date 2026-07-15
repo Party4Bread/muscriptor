@@ -141,6 +141,17 @@ export class PianoRoll {
    * app can re-sync playback and regenerate the exported MIDI. Set by the owner.
    */
   onChange: (() => void) | null = null;
+  /**
+   * Fired with the new selection size whenever the selection changes, so the UI
+   * can reflect how many notes are selected (e.g. to offer "assign to
+   * instrument"). Set by the owner.
+   */
+  onSelectionChange: ((size: number) => void) | null = null;
+  /**
+   * Rubber-band rectangle currently being dragged (canvas-relative px), drawn as
+   * a translucent overlay; null when no box-select is in progress.
+   */
+  private selectionRect: { x0: number; y0: number; x1: number; y1: number } | null = null;
   /** Undo / redo stacks of whole-note-list snapshots (deep-copied). */
   private history: RollNote[][] = [];
   private future: RollNote[][] = [];
@@ -259,6 +270,8 @@ export class PianoRoll {
     // the canvas/app for the roll's whole lifetime, not to one transcription.
     this.editable = false;
     this.selected.clear();
+    this.selectionRect = null;
+    this.notifySelection();
     this.history = [];
     this.future = [];
     this.pendingSnapshot = null;
@@ -352,7 +365,10 @@ export class PianoRoll {
   /** Enter or leave edit mode. Leaving clears the current selection. */
   setEditable(editable: boolean) {
     this.editable = editable;
-    if (!editable) this.selected.clear();
+    if (!editable) {
+      this.selected.clear();
+      this.notifySelection();
+    }
   }
 
   get isEditable(): boolean {
@@ -402,6 +418,7 @@ export class PianoRoll {
   select(note: RollNote | null, additive = false) {
     if (note === null) {
       this.selected.clear();
+      this.notifySelection();
       return;
     }
     if (additive) {
@@ -411,6 +428,13 @@ export class PianoRoll {
       this.selected.clear();
       this.selected.add(note);
     }
+    this.notifySelection();
+  }
+
+  /** Replace the selection with exactly `notes` (used by rubber-band select). */
+  setSelection(notes: Iterable<RollNote>) {
+    this.selected = new Set(notes);
+    this.notifySelection();
   }
 
   isSelected(note: RollNote): boolean {
@@ -427,6 +451,65 @@ export class PianoRoll {
 
   clearSelection() {
     this.selected.clear();
+    this.notifySelection();
+  }
+
+  private notifySelection() {
+    this.onSelectionChange?.(this.selected.size);
+  }
+
+  /**
+   * Reassign every selected note to `instrument` as one undoable edit. Returns
+   * true (and fires onChange) only when at least one note actually changes, so
+   * re-picking a note's current instrument is a no-op that leaves no history.
+   */
+  setInstrumentForSelected(instrument: string): boolean {
+    if (this.selected.size === 0) return false;
+    let changed = false;
+    for (const n of this.notes) {
+      if (this.selected.has(n) && n.instrument !== instrument) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return false;
+    this.pushHistory(this.notes.map((n) => ({ ...n })));
+    for (const n of this.notes) {
+      if (this.selected.has(n)) n.instrument = instrument;
+    }
+    this.onChange?.();
+    return true;
+  }
+
+  /**
+   * Notes whose drawn rectangle intersects the canvas-relative box
+   * (x0,y0)-(x1,y1). Uses the last rendered layout so a box lands on exactly
+   * what's on screen; hidden instruments are skipped (they can't be seen).
+   */
+  notesInBox(x0: number, y0: number, x1: number, y1: number): RollNote[] {
+    const rowH = this.lastRowH;
+    if (rowH <= 0) return [];
+    const left = Math.min(x0, x1);
+    const right = Math.max(x0, x1);
+    const top = Math.min(y0, y1);
+    const bottom = Math.max(y0, y1);
+    const out: RollNote[] = [];
+    for (const n of this.notes) {
+      if (n.pitch < PITCH_MIN || n.pitch > PITCH_MAX) continue;
+      if (this.hiddenInstruments.has(n.instrument)) continue;
+      const ny = (this.lastPitchTop - n.pitch) * rowH;
+      if (ny > bottom || ny + rowH < top) continue;
+      const nx = KEY_WIDTH + (n.start - this.lastOffset) * this._pxPerSec;
+      const nw = Math.max(2, (n.end - n.start) * this._pxPerSec);
+      if (nx > right || nx + nw < left) continue;
+      out.push(n);
+    }
+    return out;
+  }
+
+  /** Set (or clear with null) the rubber-band rectangle drawn over the roll. */
+  setSelectionRect(rect: { x0: number; y0: number; x1: number; y1: number } | null) {
+    this.selectionRect = rect;
   }
 
   /**
@@ -458,6 +541,7 @@ export class PianoRoll {
     this.pushHistory(this.notes.map((n) => ({ ...n })));
     this.notes = this.notes.filter((n) => !this.selected.has(n));
     this.selected.clear();
+    this.notifySelection();
     this.onChange?.();
   }
 
@@ -481,6 +565,7 @@ export class PianoRoll {
     this.future.push(this.notes.map((n) => ({ ...n })));
     this.notes = prev;
     this.selected.clear();
+    this.notifySelection();
     this.onChange?.();
   }
 
@@ -490,6 +575,7 @@ export class PianoRoll {
     this.history.push(this.notes.map((n) => ({ ...n })));
     this.notes = next;
     this.selected.clear();
+    this.notifySelection();
     this.onChange?.();
   }
 
@@ -513,6 +599,7 @@ export class PianoRoll {
     this.notes = this.notes.filter((n) => !within(n.start));
     for (const n of notes) this.notes.push(n);
     this.selected.clear();
+    this.notifySelection();
     this.onChange?.();
   }
 
@@ -681,6 +768,20 @@ export class PianoRoll {
       }
     }
     ctx.globalAlpha = 1;
+
+    // Rubber-band selection rectangle (drawn while dragging a box over the roll).
+    if (this.selectionRect) {
+      const { x0, y0, x1, y1 } = this.selectionRect;
+      const rx = Math.min(x0, x1);
+      const ry = Math.min(y0, y1);
+      const rw = Math.abs(x1 - x0);
+      const rh = Math.abs(y1 - y0);
+      ctx.fillStyle = "rgba(255, 85, 119, 0.12)";
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = "rgba(255, 85, 119, 0.8)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+    }
 
     // Playhead
     const px = KEY_WIDTH + (this.playhead - offsetSec) * pxPerSec;

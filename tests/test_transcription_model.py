@@ -306,6 +306,125 @@ def test_redecode_chunk_out_of_range_raises():
 
 
 # ---------------------------------------------------------------------------
+# Encoding edited notes into a forced prefix (notes_to_prefix_tokens)
+# ---------------------------------------------------------------------------
+
+
+def _note(pitch, start, end, instrument):
+    return SimpleNamespace(pitch=pitch, start=start, end=end, instrument=instrument)
+
+
+def _decode(model, tokens, seek, next_seek):
+    """Decode a chunk's tokens back into note events for round-trip checks."""
+    from muscriptor.events import ChunkBoundary, decode_model_tokens
+
+    return list(
+        decode_model_tokens(
+            iter([ChunkBoundary(seek, next_seek), *tokens]),
+            model._tokenizer._vocab,
+            model._instrument_for_program,
+            frame_rate=model._tokenizer.frame_rate,
+        )
+    )
+
+
+def test_notes_to_prefix_tokens_keeps_notes_before_the_cut():
+    from muscriptor.events import NoteEndEvent, NoteStartEvent
+
+    model = _real_model()
+    notes = [
+        _note(60, 0.5, 1.0, "acoustic_piano"),  # fully before the cut
+        _note(64, 1.5, 4.5, "acoustic_piano"),  # onset before cut, sustains past it
+        _note(67, 3.0, 4.0, "acoustic_piano"),  # onset after the cut → dropped
+    ]
+    prefix = model.notes_to_prefix_tokens(
+        notes, chunk_index=0, total_chunks=2, cut_time=2.0
+    )
+    events = _decode(model, prefix, seek=0.0, next_seek=5.0)
+    starts = [e for e in events if isinstance(e, NoteStartEvent)]
+
+    # Only the two onsets before 2.0s are kept, both as acoustic piano.
+    assert sorted((s.pitch, round(s.start_time, 2)) for s in starts) == [
+        (60, 0.5),
+        (64, 1.5),
+    ]
+    assert all(s.instrument == "acoustic_piano" for s in starts)
+    # The note fully inside the window has its real offset (a note-off at 1.0s).
+    ends = {
+        e.start_event.pitch: round(e.end_time, 2)
+        for e in events
+        if isinstance(e, NoteEndEvent)
+    }
+    assert ends[60] == 1.0
+    # The note that sustains past the cut is left open in the prefix: exactly one
+    # explicit note-off token (for pitch 60), none for pitch 64. The regenerated
+    # tail — not this prefix — decides when 64 finally releases.
+    vocab = model._tokenizer._vocab
+    offs = 0
+    prev_vel0 = False
+    for t in prefix:
+        ev = vocab[t]
+        if ev.type == "velocity":
+            prev_vel0 = ev.value == 0
+        elif ev.type == "pitch":
+            if prev_vel0:
+                offs += 1
+                assert ev.value == 60
+    assert offs == 1
+
+
+def test_notes_to_prefix_tokens_empty_when_cut_at_or_before_seek():
+    model = _real_model()
+    notes = [_note(60, 5.2, 5.8, "acoustic_piano")]
+    # Chunk 1 spans [5, 10); a cut at its seek keeps nothing.
+    assert (
+        model.notes_to_prefix_tokens(notes, chunk_index=1, total_chunks=2, cut_time=5.0)
+        == []
+    )
+    assert (
+        model.notes_to_prefix_tokens(
+            notes, chunk_index=1, total_chunks=2, cut_time=None
+        )
+        == []
+    )
+
+
+def test_notes_to_prefix_tokens_encodes_drums_and_ties():
+    from muscriptor.events import NoteStartEvent
+
+    model = _real_model()
+    notes = [
+        _note(38, 5.4, 5.41, "drums"),  # a drum hit inside chunk 1
+        _note(60, 4.0, 6.0, "acoustic_piano"),  # sustained in from chunk 0 → tie
+    ]
+    prefix = model.notes_to_prefix_tokens(
+        notes, chunk_index=1, total_chunks=2, cut_time=6.0
+    )
+    # The tie prologue names the sustained (program, pitch); a `tie` token ends it.
+    vocab = model._tokenizer._vocab
+    types = [vocab[t].type for t in prefix]
+    assert "tie" in types
+    piano_program = model._program_for_instrument("acoustic_piano")
+    tie_idx = types.index("tie")
+    prologue = [(vocab[t].type, vocab[t].value) for t in prefix[:tie_idx]]
+    assert ("program", piano_program) in prologue
+    assert ("pitch", 60) in prologue
+    # The drum hit decodes back inside the chunk.
+    events = _decode(model, prefix, seek=5.0, next_seek=10.0)
+    drums = [
+        e for e in events if isinstance(e, NoteStartEvent) and e.instrument == "drums"
+    ]
+    assert [d.pitch for d in drums] == [38]
+
+
+def test_notes_to_prefix_tokens_unknown_instrument_raises():
+    model = _real_model()
+    notes = [_note(60, 0.1, 0.2, "definitely_not_an_instrument")]
+    with pytest.raises(ValueError):
+        model.notes_to_prefix_tokens(notes, chunk_index=0, total_chunks=1, cut_time=4.0)
+
+
+# ---------------------------------------------------------------------------
 # Cascading re-decode (cross-chunk tie coupling)
 # ---------------------------------------------------------------------------
 
