@@ -1,109 +1,37 @@
 """Tokenizer helpers used only by the unit tests.
 
 The shipped package decodes straight from token indices to streamed events
-(:func:`muscriptor.events.decode_model_tokens`), so the note-event ↔ token
-round-trip path — encoding (``note_event2event`` / ``encode_note_events``) and
-the per-chunk note-list decode (``event2note_event`` / ``decode_tokens``) — is
-exercised only by tests and lives here rather than as dead code in the package.
+(:func:`muscriptor.events.decode_model_tokens`). The encode direction
+(``note_event2event`` / ``encode_note_events``) now lives in the package
+(:mod:`muscriptor.tokenizer.encode`), used by the interactive re-decode to
+force edited notes as a chunk prefix; it is re-exported here so existing tests
+keep their import site. The per-chunk note-list *decode* (``event2note_event`` /
+``decode_tokens``) is exercised only by tests and still lives here.
 """
 
 from collections import Counter
 
+from muscriptor.tokenizer.encode import (
+    encode_index_map,
+    encode_note_events,
+    note_event2event,
+)
 from muscriptor.tokenizer.notes import (
     DRUM_PROGRAM,
     Event,
     NoteEvent,
     TieNoteEvent,
-    build_event_vocab,
     sort_note_events,
     sort_tie_note_events,
 )
 
-
-def note_event2event(
-    note_events: list[NoteEvent],
-    tie_note_events: list[TieNoteEvent] | None = None,
-    start_time: float = 0.0,
-    frame_rate: int = 100,
-) -> list[Event]:
-    if tie_note_events is not None:
-        sort_tie_note_events(tie_note_events)
-    note_events.sort(
-        key=lambda n: (
-            round(n.time * frame_rate),
-            n.is_drum,
-            n.program,
-            n.velocity,
-            n.pitch,
-        )
-    )
-
-    events = []
-    start_tick = round(start_time * frame_rate)
-    tick_state = start_tick
-    program_state = None
-
-    if tie_note_events:
-        for tne in tie_note_events:
-            if tne.program != program_state:
-                events.append(Event(type="program", value=tne.program))
-                program_state = tne.program
-            events.append(Event(type="pitch", value=tne.pitch))
-
-    events.append(Event(type="tie", value=0))
-
-    velocity_state = None
-    for ne in note_events:
-        if ne.is_drum and ne.velocity == 0:
-            continue
-
-        ne_tick = round(ne.time * frame_rate)
-        if ne_tick > tick_state:
-            shift_ticks = ne_tick - start_tick
-            events.append(Event(type="shift", value=shift_ticks))
-            tick_state = ne_tick
-        elif ne_tick == tick_state:
-            pass
-        else:
-            raise ValueError(
-                f"NoteEvent tick {ne_tick} at time {ne.time} is smaller than tick_state {tick_state}."
-            )
-
-        if ne.is_drum and ne.velocity == 1:
-            if velocity_state != 1 or velocity_state is None:
-                events.append(Event(type="velocity", value=1))
-                velocity_state = 1
-            events.append(Event(type="drum", value=ne.pitch))
-        else:
-            if ne.program != program_state or program_state is None:
-                events.append(Event(type="program", value=ne.program))
-                program_state = ne.program
-            if ne.velocity != velocity_state or velocity_state is None:
-                events.append(Event(type="velocity", value=ne.velocity))
-                velocity_state = ne.velocity
-            events.append(Event(type="pitch", value=ne.pitch))
-
-    return events
-
-
-def encode_index_map(max_shift_steps: int) -> dict[tuple[str, int], int]:
-    """Inverse of :func:`muscriptor.tokenizer.notes.build_event_vocab`."""
-    return {
-        (e.type, e.value): i for i, e in enumerate(build_event_vocab(max_shift_steps))
-    }
-
-
-def encode_note_events(
-    note_events: list[NoteEvent],
-    max_shift_steps: int,
-    tie_note_events: list[TieNoteEvent] | None = None,
-    start_time: float = 0.0,
-    frame_rate: int = 100,
-) -> list[int]:
-    """Encode note events into model token indices (test counterpart of decode)."""
-    events = note_event2event(note_events, tie_note_events, start_time, frame_rate)
-    index = encode_index_map(max_shift_steps)
-    return [index[(e.type, e.value)] for e in events]
+__all__ = [
+    "encode_index_map",
+    "encode_note_events",
+    "note_event2event",
+    "event2note_event",
+    "decode_tokens",
+]
 
 
 def event2note_event(

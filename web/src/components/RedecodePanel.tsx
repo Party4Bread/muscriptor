@@ -131,6 +131,16 @@ export function RedecodePanel(props: {
     }
   }
 
+  // The time (s) the prefix is cut at: everything the user has on the roll with
+  // an onset before this is kept and forced as context; the rest is regenerated.
+  // Cutting at token `cut` uses that token's time; cut 0 keeps nothing (whole
+  // chunk), a cut past the last token keeps the whole chunk's notes.
+  function cutTime(): number {
+    if (tokens === null || tokens.length === 0 || cut <= 0) return chunkRange.seek;
+    if (cut >= tokens.length) return chunkRange.next ?? chunkRange.seek + job.segment;
+    return tokens[cut].time;
+  }
+
   async function run() {
     const roll = rollRef.current;
     if (!roll || tokens === null) return;
@@ -138,7 +148,26 @@ export function RedecodePanel(props: {
     setError(null);
     setNotice(null);
     try {
-      const res = await redecodeChunk(job.id, chunk, { cut, instruments });
+      const ct = cutTime();
+      // Send the roll's current (edited) notes that fall in the kept window, so
+      // the re-decode continues from what's on screen rather than the model's
+      // original tokens. Notes sustained into the chunk (start < seek) are
+      // included so their tie is threaded correctly.
+      const prefixNotes = roll
+        .getNotes()
+        .filter((n) => n.end > chunkRange.seek && n.start < ct)
+        .map((n) => ({
+          pitch: n.pitch,
+          start: n.start,
+          end: n.end,
+          instrument: n.instrument,
+        }));
+      const res = await redecodeChunk(job.id, chunk, {
+        cut,
+        instruments,
+        prefix_notes: prefixNotes,
+        cut_time: ct,
+      });
       roll.replaceNotesInWindow(res.seek, res.next_seek, eventsToNotes(res.notes));
       setTokens(res.tokens);
       setChunkRange({ seek: res.seek, next: res.next_seek });
@@ -169,7 +198,8 @@ export function RedecodePanel(props: {
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <strong className="text-content">Re-decode</strong>
         <span className="text-xs text-muted">
-          Regenerate a chunk from a chosen token, as a chosen instrument.
+          Regenerate a chunk from a chosen point — your edited notes before it
+          are kept as context — as a chosen instrument.
         </span>
 
         <div className="ml-auto flex items-center gap-1.5">
@@ -298,7 +328,9 @@ export function RedecodePanel(props: {
         {error && <span className="text-xs text-[#ff6b8a]">{error}</span>}
         {notice && <span className="text-xs text-accent">{notice}</span>}
         <span className="text-xs text-faint">
-          Keeps {cut} token{cut === 1 ? "" : "s"} as a forced prefix.
+          {cut === 0
+            ? "Regenerates the whole chunk."
+            : `Keeps your notes up to ${fmt(cutTime())} as context (your edits included).`}
         </span>
       </div>
     </section>

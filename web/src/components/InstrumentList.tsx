@@ -51,10 +51,22 @@ function InstrumentRow(props: {
   /** In edit mode the row's name area becomes a "paint with this" selector. */
   editing: boolean;
   active: boolean;
+  /** When editing with notes selected, clicking reassigns them to this instrument. */
+  assignMode: boolean;
   onActivate: () => void;
 }) {
-  const { name, muted, soloed, onToggleMute, onToggleSolo, onHover, editing, active, onActivate } =
-    props;
+  const {
+    name,
+    muted,
+    soloed,
+    onToggleMute,
+    onToggleSolo,
+    onHover,
+    editing,
+    active,
+    assignMode,
+    onActivate,
+  } = props;
   return (
     <li
       className="group flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-muted transition-colors duration-150 ease-fluid hover:bg-white/[0.04] hover:text-content [animation:rise_0.4s_var(--ease-fluid)_both]"
@@ -66,11 +78,17 @@ function InstrumentRow(props: {
           "flex min-w-0 flex-1 items-center gap-2.5 rounded-md transition-opacity duration-150 ease-fluid",
           muted && "opacity-10",
           editing && "cursor-pointer",
-          editing && active && "ring-1 ring-accent",
+          editing && active && !assignMode && "ring-1 ring-accent",
         )}
         role={editing ? "button" : undefined}
         aria-pressed={editing ? active : undefined}
-        title={editing ? `Draw new notes as ${label(name)}` : undefined}
+        title={
+          editing
+            ? assignMode
+              ? `Reassign selected notes to ${label(name)}`
+              : `Draw new notes as ${label(name)}`
+            : undefined
+        }
         onClick={editing ? onActivate : undefined}
       >
         <span
@@ -80,10 +98,17 @@ function InstrumentRow(props: {
         <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap">
           {label(name)}
         </span>
-        {editing && active && (
-          <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-accent">
-            drawing
+        {editing && assignMode ? (
+          <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-muted opacity-0 transition-opacity group-hover:opacity-100">
+            assign
           </span>
+        ) : (
+          editing &&
+          active && (
+            <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-accent">
+              drawing
+            </span>
+          )
         )}
       </div>
       <div className="flex items-center gap-0.5">
@@ -128,9 +153,15 @@ export function InstrumentList(props: {
   /** When editing, rows can be picked as the instrument new notes are drawn with. */
   editing: boolean;
   activeInstrument: string | null;
+  /** Number of notes selected on the roll; >0 turns row clicks into reassigns. */
+  selectionCount: number;
   onSetActive: (name: string) => void;
 }) {
-  const { instruments, given, audio, rollRef, editing, activeInstrument, onSetActive } = props;
+  const { instruments, given, audio, rollRef, editing, activeInstrument, selectionCount, onSetActive } =
+    props;
+  // With a selection, clicking a row reassigns those notes' instrument rather
+  // than only setting the draw instrument.
+  const assignMode = editing && selectionCount > 0;
   const [muted, setMuted] = useState<Set<string>>(() => new Set());
   const [soloed, setSoloed] = useState<string | null>(null);
 
@@ -173,6 +204,7 @@ export function InstrumentList(props: {
       onHover={(n) => rollRef.current?.setHighlightedInstrument(n)}
       editing={editing}
       active={activeInstrument === name}
+      assignMode={assignMode}
       onActivate={() => onSetActive(name)}
     />
   );
@@ -184,6 +216,12 @@ export function InstrumentList(props: {
 
   return (
     <aside className="card col-start-2 self-start px-4 pb-5 pt-4 max-[760px]:col-start-1 animate-rise [animation-delay:0.18s]">
+      {assignMode && (
+        <p className="mb-3 rounded-md border border-accent-glow bg-accent-soft px-2.5 py-1.5 text-xs leading-snug text-content">
+          Click an instrument to reassign {selectionCount} selected note
+          {selectionCount === 1 ? "" : "s"}.
+        </p>
+      )}
       {hasGiven ? (
         <>
           <h2 className="m-0 mb-3 flex items-center text-base font-semibold">

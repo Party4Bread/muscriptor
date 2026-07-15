@@ -18,6 +18,8 @@ export function PianoRollCanvas(props: {
   activeInstrumentRef: RefObject<string | null>;
   /** Called when a note is selected so the app can adopt its instrument. */
   onAdoptInstrument: (name: string) => void;
+  /** Fired with the selection size whenever the roll's selection changes. */
+  onSelectionChange: (size: number) => void;
   /** Fired after any committed edit so the app can re-sync audio + MIDI export. */
   onEdit: () => void;
 }) {
@@ -28,12 +30,15 @@ export function PianoRollCanvas(props: {
     editingRef,
     activeInstrumentRef,
     onAdoptInstrument,
+    onSelectionChange,
     onEdit,
   } = props;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   // Read the latest callbacks inside the (stable) effect without re-subscribing.
   const onAdoptRef = useRef(onAdoptInstrument);
   onAdoptRef.current = onAdoptInstrument;
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
   const onEditRef = useRef(onEdit);
   onEditRef.current = onEdit;
 
@@ -42,6 +47,7 @@ export function PianoRollCanvas(props: {
     const roll = new PianoRoll(canvas);
     rollRef.current = roll;
     roll.onChange = () => onEditRef.current();
+    roll.onSelectionChange = (size) => onSelectionChangeRef.current(size);
 
     // Wheel bindings follow the DAW convention (Ableton / FL / Reaper):
     //   ctrl/cmd + scroll → zoom the time axis (also what a macOS trackpad
@@ -81,7 +87,7 @@ export function PianoRollCanvas(props: {
     // resize / move of an existing note); a press that never moves far enough is
     // a plain click (select, or deselect on empty space).
     type EditGesture = {
-      mode: "move" | "resize" | "draw";
+      mode: "move" | "resize" | "draw" | "select";
       downX: number;
       downY: number;
       moved: boolean;
@@ -92,6 +98,8 @@ export function PianoRollCanvas(props: {
       targetEnd?: number;
       // draw: the instrument to paint with; the note is inserted lazily on drag.
       instrument?: string;
+      // select: notes selected before the box drag began (the box adds to these).
+      base?: RollNote[];
     };
     let edit: EditGesture | null = null;
 
@@ -119,11 +127,21 @@ export function PianoRollCanvas(props: {
         }
         return;
       }
-      // Empty space: deselect now; a drag (below) turns into a fresh note, drawn
-      // with the active instrument. A plain click just clears the selection.
-      roll.select(null);
+      // Empty space. Shift-drag (or a drag with no instrument to paint) rubber-
+      // band-selects notes; otherwise a drag draws a fresh note with the active
+      // instrument. A plain click just clears the selection.
       const inst = activeInstrumentRef.current;
-      edit = inst ? { mode: "draw", downX: x, downY: y, moved: false, instrument: inst } : null;
+      if (e.shiftKey || !inst) {
+        // Shift keeps the current selection and adds the boxed notes to it; a
+        // plain box (nothing to draw) replaces the selection.
+        const base = e.shiftKey ? roll.getSelected() : [];
+        if (!e.shiftKey) roll.select(null);
+        edit = { mode: "select", downX: x, downY: y, moved: false, base };
+        roll.setSelectionRect({ x0: x, y0: y, x1: x, y1: y });
+        return;
+      }
+      roll.select(null);
+      edit = { mode: "draw", downX: x, downY: y, moved: false, instrument: inst };
     };
 
     const moveEdit = (x: number, y: number) => {
@@ -146,6 +164,11 @@ export function PianoRollCanvas(props: {
         const n = edit.target;
         n.end = Math.max(n.start + MIN_NOTE_DURATION_SEC, roll.xToSeconds(x));
         if (far) edit.moved = true;
+      } else if (edit.mode === "select") {
+        if (far) edit.moved = true;
+        roll.setSelectionRect({ x0: edit.downX, y0: edit.downY, x1: x, y1: y });
+        const box = roll.notesInBox(edit.downX, edit.downY, x, y);
+        roll.setSelection([...(edit.base ?? []), ...box]);
       } else if (edit.mode === "draw" && edit.instrument) {
         if (!far && !edit.target) return; // wait for a real drag before inserting
         if (!edit.target) {
@@ -171,6 +194,12 @@ export function PianoRollCanvas(props: {
 
     const endEdit = () => {
       if (!edit) return;
+      if (edit.mode === "select") {
+        // Selection isn't an edit — no history, just drop the rubber-band box.
+        roll.setSelectionRect(null);
+        edit = null;
+        return;
+      }
       if (edit.mode === "move" && !edit.moved && edit.originals) {
         // A click that didn't drag: undo the sub-threshold nudge so nothing changes.
         for (const [n, o] of edit.originals) {

@@ -74,6 +74,9 @@ export function App() {
   const [editing, setEditing] = useState(false);
   const [edited, setEdited] = useState(false);
   const [activeInstrument, setActiveInstrument] = useState<string | null>(null);
+  // How many notes are selected on the roll (mirrored from the PianoRoll so the
+  // instrument list can offer to reassign the selection's instrument).
+  const [selectionCount, setSelectionCount] = useState(0);
   // Interactive re-decoding: the retained job (chunk tokens + audio, server-side)
   // and whether the token-inspector panel is open.
   const [job, setJob] = useState<TranscriptionJob | null>(null);
@@ -168,6 +171,18 @@ export function App() {
         // Keep the previous MIDI on failure (network / aborted) — the roll and
         // audio still reflect the edit; only the download lags.
       });
+  }
+
+  // Pick an instrument in the list. It becomes the instrument new notes are
+  // drawn with; if notes are currently selected, it also reassigns them to that
+  // instrument (an undoable edit) — the way to change an existing note's
+  // instrument.
+  function pickInstrument(name: string) {
+    setActiveInstrument(name);
+    const roll = rollRef.current;
+    if (editing && roll && roll.selectionSize > 0) {
+      roll.setInstrumentForSelected(name);
+    }
   }
 
   // Fired by the roll after any committed edit: re-sync playback to the edited
@@ -479,6 +494,7 @@ export function App() {
             editingRef={editingRef}
             activeInstrumentRef={activeInstrumentRef}
             onAdoptInstrument={setActiveInstrument}
+            onSelectionChange={setSelectionCount}
             onEdit={handleRollEdit}
           />
 
@@ -489,7 +505,8 @@ export function App() {
             rollRef={rollRef}
             editing={editing}
             activeInstrument={activeInstrument}
-            onSetActive={setActiveInstrument}
+            selectionCount={selectionCount}
+            onSetActive={pickInstrument}
           />
 
           {editing && (
@@ -500,10 +517,19 @@ export function App() {
               <span className="text-content">
                 {activeInstrument ? label(activeInstrument) : "…"}
               </span>{" "}
-              note,
-              and press <kbd>Delete</kbd> to remove. <kbd>⌘/Ctrl</kbd>+
-              <kbd>Z</kbd> undoes. Pick a different instrument in the list to draw
-              with it.{edited && " Export reflects your edits."}
+              note, and press <kbd>Delete</kbd> to remove. <kbd>Shift</kbd>-click
+              or <kbd>Shift</kbd>-drag a box to select several notes.{" "}
+              {selectionCount > 0 ? (
+                <>
+                  Click an instrument in the list to reassign the{" "}
+                  <span className="text-content">{selectionCount} selected</span>{" "}
+                  note{selectionCount === 1 ? "" : "s"}.
+                </>
+              ) : (
+                "Pick a different instrument in the list to draw with it; select notes first to change their instrument."
+              )}{" "}
+              <kbd>⌘/Ctrl</kbd>+<kbd>Z</kbd> undoes.
+              {edited && " Export reflects your edits."}
             </p>
           )}
 
